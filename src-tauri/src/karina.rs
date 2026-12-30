@@ -610,14 +610,17 @@ fn local_minutes() -> i32 {
         tm_yday: i32,
         tm_isdst: i32,
     }
+    // The unsuffixed `time` / `localtime_s` are static-inline wrappers in
+    // the CRT headers, not linkable symbols; the 64-bit forms are the real
+    // UCRT exports (time_t is __time64_t on x64 Windows).
     extern "C" {
-        fn time(timer: *mut i64) -> i64;
-        fn localtime_s(tm: *mut Tm, timer: *const i64) -> i32;
+        fn _time64(timer: *mut i64) -> i64;
+        fn _localtime64_s(tm: *mut Tm, timer: *const i64) -> i32;
     }
     // SAFETY: both calls take plain out-parameters that outlive them.
     unsafe {
         let mut now: i64 = 0;
-        time(&mut now);
+        _time64(&mut now);
         let mut tm = Tm {
             tm_sec: 0,
             tm_min: 0,
@@ -629,7 +632,7 @@ fn local_minutes() -> i32 {
             tm_yday: 0,
             tm_isdst: 0,
         };
-        if localtime_s(&mut tm, &now) != 0 {
+        if _localtime64_s(&mut tm, &now) != 0 {
             return 12 * 60;
         }
         tm.tm_hour * 60 + tm.tm_min
