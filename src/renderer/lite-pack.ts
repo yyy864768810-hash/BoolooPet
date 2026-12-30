@@ -95,3 +95,48 @@ function litePackWalkFps(pack: PetDefinition | null | undefined): number {
   if (!walk) return 0;
   return Number(walk.fps) > 0 ? Number(walk.fps) : 8;
 }
+
+/** The window edges a pet can drape itself over (perch.rs picks one). */
+type LitePerchEdge = 'top' | 'bottom' | 'left' | 'right';
+
+/**
+ * The perch animation a pack declares for `edge`, or null.
+ *
+ * A pack opts into draping over window edges by declaring `perch-top`,
+ * `perch-bottom` and `perch-side` (the side pose peeks out from the left
+ * edge as drawn; the right edge is its mirror). All three are required:
+ * a pack missing one keeps the old sit-on-the-top-edge perch, so the pose
+ * never changes to an edge the art cannot answer.
+ */
+function litePackPerchAnimation(
+  pack: PetDefinition | null | undefined,
+  edge: string,
+): string | null {
+  if (!litePackAnimation(pack, 'perch-top') || !litePackAnimation(pack, 'perch-bottom')
+      || !litePackAnimation(pack, 'perch-side')) return null;
+  return edge === 'top' ? 'perch-top'
+    : edge === 'bottom' ? 'perch-bottom'
+    : edge === 'left' || edge === 'right' ? 'perch-side'
+    : null;
+}
+
+/**
+ * Where the window edge crosses a perch frame, as frame fractions.
+ *
+ * The pack declares it per animation (`anchorX`/`anchorY`); a pose that
+ * omits it anchors at its centre-bottom-ish default rather than failing.
+ * `mirrored` flips the x fraction for the right-edge mirror of the side pose.
+ */
+function litePackPerchAnchor(
+  pack: PetDefinition | null | undefined,
+  name: string,
+  mirrored: boolean,
+): { x: number; y: number } {
+  const animation = litePackAnimation(pack, name);
+  const clamp01 = (value: unknown, fallback: number) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : fallback;
+  };
+  const x = clamp01(animation?.anchorX, 0.5);
+  return { x: mirrored ? 1 - x : x, y: clamp01(animation?.anchorY, 0.62) };
+}

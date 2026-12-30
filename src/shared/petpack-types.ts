@@ -34,6 +34,9 @@ interface PetPackAnimation {
   loop: boolean;
   flipX?: boolean;
   flipY?: boolean;
+  /** Where the window edge crosses this frame, as frame fractions (perch poses). */
+  anchorX?: number;
+  anchorY?: number;
   returnTo?: string;
 }
 

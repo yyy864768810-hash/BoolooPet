@@ -139,6 +139,25 @@ interface KarinaInboxResult {
 interface KarinaMessage {
   id: string;
   text: string;
+  /** Peek over the foreground window's bottom edge before announcing. */
+  peek?: boolean;
+  /** Hold the message up as a sign instead of a plain bubble. */
+  sign?: boolean;
+  /** Announce with hearts/stars (exams, birthdays). */
+  cheer?: boolean;
+  /** Switch to this outfit's poses (`outfit-<name>-…` animations), if any. */
+  outfit?: string;
+}
+
+/**
+ * Changsha's weather for a weather moment over the pet's head, read by Rust
+ * from `Desktop/Karina收件箱/weather.json` (see src-tauri/src/karina.rs).
+ * `source: 'season'` is the gentle guess used when no fresh file exists.
+ */
+interface KarinaWeather {
+  condition: 'rain' | 'snow' | 'wind' | 'thunder' | 'sunny' | 'cloudy';
+  temp_c: number | null;
+  source: 'file' | 'season';
 }
 
 /** i18n dictionary value: a string, or an array (e.g. the click speech lines) */
@@ -405,6 +424,8 @@ interface AppConfig {
    * older config files, which reads as off.
    */
   perchOnWindow?: boolean;
+  /** Outfit pose set (`outfit-<name>-…` pack animations); '' = normal. */
+  outfit?: string;
   /** Active built-in skin id or imported PetPack id. */
   currentPetId: string;
   /** Pet skin */
@@ -597,6 +618,18 @@ interface WeatherResult {  ok: boolean;
 interface PetApi {
   /** React to files dropped on the native pet window. */
   onFileDrop(cb: (drop: PetFileDrop) => void): () => void;
+  /** A file drag is hovering the pet window (true) or left it (false). */
+  onFileDragHover(cb: (hovering: boolean, position?: { x: number; y: number }) => void): () => void;
+  /** The edge the pet is draped over ('top'|'bottom'|'left'|'right'|'none'). */
+  onPerchEdge(cb: (edge: string) => void): () => void;
+  /** Sustained fast typing was noticed (rate only, never key content). */
+  onTypingCheer(cb: () => void): () => void;
+  /** Half an hour without mouse/keyboard (never late at night). */
+  onIdleCheck(cb: () => void): () => void;
+  /** First activity after 4+ hours idle. */
+  onWakeGreeting(cb: () => void): () => void;
+  /** A long text was just copied (length only; content never leaves Rust). */
+  onClipboardLong(cb: () => void): () => void;
   /** Play an action chosen from the pet's context menu. */
   onPetAction(cb: (action: string) => void): () => void;
   /** Feeding tray / cat teaser chosen from the pet's context menu. */
@@ -684,6 +717,12 @@ interface PetApi {
    * file simply answers with an empty list.
    */
   karinaMessagesPoll(): Promise<KarinaMessage[]>;
+  /** Changsha's weather (or a seasonal guess) for a weather moment. */
+  karinaWeather(): Promise<KarinaWeather>;
+  /** Move to the foreground window's bottom edge and peek over it. */
+  karinaPeek(): void;
+  /** Cursor offset from the pet window's centre, in logical pixels. */
+  cursorOffset(): Promise<[number, number]>;
   /**
    * Open the Muse chat (https://muse.ai) in the default browser. Like
    * `openProjectPage`, the address lives in Rust and takes no arguments.

@@ -641,6 +641,20 @@ pub fn cursor_in_window(window: WebviewWindow) -> Result<Option<(f64, f64)>, Str
     }
 }
 
+/// Cursor offset from the pet window's centre in logical pixels, wherever
+/// the cursor is — the perch pose leans a little towards it.
+#[tauri::command]
+pub fn cursor_offset(window: WebviewWindow) -> Result<(f64, f64), String> {
+    let cursor = window.cursor_position().map_err(|e| e.to_string())?;
+    let position = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    Ok((
+        (cursor.x - (position.x as f64 + size.width as f64 / 2.0)) / scale,
+        (cursor.y - (position.y as f64 + size.height as f64 / 2.0)) / scale,
+    ))
+}
+
 #[tauri::command]
 pub fn config_get(state: State<'_, ConfigState>) -> Value {
     state.snapshot()

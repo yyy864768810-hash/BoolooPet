@@ -64,6 +64,7 @@ pub fn defaults() -> Value {
         // Sit on the foreground window's top edge (Windows only, perch.rs).
         // Off by default: it takes over the pet's position, which is a choice.
         "perchOnWindow": false,
+        "outfit": "",
         "fileDropReactions": true,
         "standReminderEnabled": true,
         "standReminderMinutes": 5,

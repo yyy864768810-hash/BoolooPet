@@ -1,10 +1,17 @@
 html, body { width: 300px; height: 300px; margin: 0; overflow: hidden; background: transparent; }
 body { position: relative; }
 canvas { display: block; width: 300px; height: 300px; cursor: grab; }
+/* Weather over her head: purely decorative, never eats a click. */
+#pet-weather { position: absolute; inset: 0; pointer-events: none; }
 #pet-speech { position: absolute; bottom: 148px; left: 50%; transform: translateX(-50%); max-width: 252px; width: max-content; padding: 8px 12px; border-radius: 14px; border: 1px solid #f1c394; background: #fffaf0; color: #653e24; box-shadow: 0 3px 10px #75411630; font: 13px/1.4 "Microsoft YaHei", "Segoe UI", sans-serif; text-align: center; pointer-events: none; }
 #pet-speech[hidden] { display: none; }
+/* A message held up as a sign: board-like frame with a little flag pole. */
+#pet-speech.sign { border: 2px solid #b07a45; border-radius: 6px; background: #fff6e3; box-shadow: 0 4px 0 -2px #b07a45, 0 8px 14px #75411640; font-weight: 600; }
+#pet-speech.sign::after { content: ''; position: absolute; left: 50%; top: 100%; width: 4px; height: 16px; margin-left: -2px; background: #b07a45; border-radius: 2px; }
+#pet-speech.clickable { pointer-events: auto; cursor: pointer; }
 #pet-hearts { position: absolute; color: #ff7d9d; font: bold 22px "Segoe UI", sans-serif; text-shadow: 0 2px 4px #7e294655; pointer-events: none; animation: heart-float 1.25s ease-out forwards; }
 #pet-hearts[hidden] { display: none; }
+#pet-hearts.big { font-size: 26px; letter-spacing: 2px; }
 #pet-dream { position: absolute; min-width: 27px; height: 27px; padding: 3px 5px; border: 1px solid #f1c394; border-radius: 50%; background: #fffaf0e8; color: #653e24; box-shadow: 0 3px 10px #75411630; font: 18px/27px "Segoe UI Emoji", "Microsoft YaHei", sans-serif; text-align: center; pointer-events: none; animation: dream-float 1.7s ease-in-out infinite; }
 #pet-dream[hidden] { display: none; }
 /* System-load badge: the same shape as the dream bubble, kept on the left so the

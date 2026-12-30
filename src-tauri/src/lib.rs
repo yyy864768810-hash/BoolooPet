@@ -326,6 +326,7 @@ pub fn run() {
             // Follows the foreground window while `perchOnWindow` is on
             // (a no-op elsewhere, and idle while the setting is off).
             perch::spawn_perch(app.handle());
+            karina::spawn_activity_watch(app.handle());
 
             // Safety net: the pet window starts hidden and is revealed by
             // show_pet_window once the renderer is up. If that never happens (boot
@@ -363,6 +364,7 @@ pub fn run() {
             window::drag_end,
             window::set_click_through,
             window::cursor_in_window,
+            window::cursor_offset,
             window::window_edge_gaps,
             window::window_flight_bounds,
             window::config_get,
@@ -382,6 +384,8 @@ pub fn run() {
             opener::open_muse_chat,
             karina::karina_inbox_drop,
             karina::karina_messages_poll,
+            karina::karina_weather,
+            perch::karina_peek,
             custom::custom_get,
             custom::custom_pick_preview,
             custom::custom_cutout_preview,

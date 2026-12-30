@@ -826,6 +826,24 @@ assert.equal(
   'and to idling when it does not even walk',
 );
 assert.equal(packs.litePackAnimationName(pack, 'wave'), 'wave');
+// Perch poses: all three or none, side mirrors for the right edge, and the
+// anchor fractions come from the manifest.
+const perchPack = { sprite: pack.sprite, animations: {
+  ...pack.animations,
+  'perch-top': { frames: [0], fps: 2, loop: true, anchorX: 0.5, anchorY: 0.612 },
+  'perch-bottom': { frames: [1], fps: 2, loop: true, anchorX: 0.5, anchorY: 0.7812 },
+  'perch-side': { frames: [2], fps: 2, loop: true, anchorX: 0.3906, anchorY: 0.5312 },
+} };
+assert.equal(packs.litePackPerchAnimation(perchPack, 'top'), 'perch-top');
+assert.equal(packs.litePackPerchAnimation(perchPack, 'bottom'), 'perch-bottom');
+assert.equal(packs.litePackPerchAnimation(perchPack, 'left'), 'perch-side');
+assert.equal(packs.litePackPerchAnimation(perchPack, 'right'), 'perch-side');
+assert.equal(packs.litePackPerchAnimation(pack, 'top'), null,
+  'a pack without perch poses keeps the old top-edge sit');
+assert.deepEqual(packJson(packs.litePackPerchAnchor(perchPack, 'perch-side', false)),
+  { x: 0.3906, y: 0.5312 });
+assert.ok(Math.abs(packs.litePackPerchAnchor(perchPack, 'perch-side', true).x - 0.6094) < 1e-9,
+  'the right edge mirrors the side anchor');
 assert.equal(packs.litePackAnimationName(pack, 'groom'), 'idle', 'a missing action falls back to idling');
 assert.equal(
   packs.litePackAnimationName({ sprite: pack.sprite, animations: { walk: pack.animations.walk } }, 'sleep'),
@@ -856,7 +874,9 @@ assert.match(appSource, /litePackFrameRect\(definition/);
 assert.match(appSource, /pack\.sheet, frame\.x, frame\.y/);
 const apiSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-api.ts'), 'utf8');
 for (const command of ['pet_list', 'pet_import', 'pet_export', 'pet_remove',
-  'karina_inbox_drop', 'karina_messages_poll', 'open_muse_chat']) {
+  'karina_inbox_drop', 'karina_messages_poll', 'open_muse_chat', 'karina_peek',
+  'cursor_offset', 'karina_weather', 'perch-edge', 'typing-cheer', 'idle-check', 'wake-greeting',
+  'clipboard-long', 'tauri://drag-enter', 'tauri://drag-leave']) {
   assert.match(apiSource, new RegExp(command), `lite-api is missing the ${command} bridge`);
 }
 const libSource = readFileSync(join(process.cwd(), 'src-tauri', 'src', 'lib.rs'), 'utf8');
@@ -864,7 +884,8 @@ assert.match(libSource, /mod petpack;/);
 assert.match(libSource, /mod karina;/);
 assert.match(libSource, /mod perch;/);
 for (const command of ['petpack::pet_list', 'petpack::pet_import', 'petpack::pet_export', 'petpack::pet_remove',
-  'karina::karina_inbox_drop', 'karina::karina_messages_poll', 'opener::open_muse_chat']) {
+  'karina::karina_inbox_drop', 'karina::karina_messages_poll', 'karina::karina_weather', 'opener::open_muse_chat',
+  'perch::karina_peek', 'window::cursor_offset']) {
   assert.match(libSource, new RegExp(command), `${command} is not registered`);
 }
 const tauriConfigFile = JSON.parse(readFileSync(join(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8'));
@@ -879,6 +900,15 @@ assert.match(settingsSource, /petImport\(\)/);
 assert.match(settingsSource, /petExport\(id\)/);
 assert.match(settingsSource, /petRemove\(id\)/);
 assert.match(readFileSync(join(renderer, 'index.html'), 'utf8'), /lite-pack\.js/);
+// Weather moments: overlay canvas that cannot eat clicks, startup + idle
+// triggers, and the outfit/scared poses they dress her in.
+assert.match(readFileSync(join(renderer, 'index.html'), 'utf8'), /id="pet-weather"/);
+assert.match(readFileSync(join(renderer, 'lite.css'), 'utf8'), /#pet-weather \{[^}]*pointer-events: none/);
+assert.match(appSource, /startWeather\('startup'\)/);
+assert.match(appSource, /startWeather\('idle'\)/);
+assert.match(appSource, /outfit-umbrella-idle/);
+assert.match(appSource, /outfit-scarf-idle/);
+assert.match(appSource, /'scared'/);
 assert.match(readFileSync(join(renderer, 'settings.html'), 'utf8'), /id="packs"/);
 assert.match(readFileSync(join(renderer, 'settings.html'), 'utf8'), /id="import-pack"/);
 // The Rust side translates its refusals out of the dictionary it embeds, so the

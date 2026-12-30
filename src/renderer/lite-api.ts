@@ -104,6 +104,19 @@
     onSettingsFocusSection: (callback: (section: string) => void) => subscribe<string>('settings-focus-section', callback),
     getSystemLoad: () => call<SystemLoad>('system_load'),
     onFileDrop: (callback: (drop: PetFileDrop) => void) => subscribe<PetFileDrop>('tauri://drag-drop', callback),
+    onFileDragHover: (callback: (hovering: boolean, position?: { x: number; y: number }) => void) => {
+      const stops = [
+        subscribe<PetFileDrop>('tauri://drag-enter', drop => callback(true, drop?.position)),
+        subscribe<PetFileDrop>('tauri://drag-over', drop => callback(true, drop?.position)),
+        subscribe<unknown>('tauri://drag-leave', () => callback(false)),
+      ];
+      return () => stops.forEach(stop => stop());
+    },
+    onPerchEdge: (callback: (edge: string) => void) => subscribe<string>('perch-edge', callback),
+    onTypingCheer: (callback: () => void) => subscribe<unknown>('typing-cheer', () => callback()),
+    onIdleCheck: (callback: () => void) => subscribe<unknown>('idle-check', () => callback()),
+    onWakeGreeting: (callback: () => void) => subscribe<unknown>('wake-greeting', () => callback()),
+    onClipboardLong: (callback: () => void) => subscribe<unknown>('clipboard-long', () => callback()),
     onPetAction: (callback: (action: string) => void) => subscribe<string>('pet-action', callback),
     onPetCare: (callback: (action: string) => void) => subscribe<string>('pet-care', callback),
     care: (action: 'tray' | 'toy' | `feed:${string}`) => send('pet_care', { action }),
@@ -158,6 +171,9 @@
     openProjectPage: () => send('open_project_page'),
     karinaInboxDrop: (paths: string[]) => call<KarinaInboxResult>('karina_inbox_drop', { paths }),
     karinaMessagesPoll: () => call<KarinaMessage[]>('karina_messages_poll'),
+    karinaWeather: () => call<KarinaWeather>('karina_weather'),
+    karinaPeek: () => send('karina_peek'),
+    cursorOffset: () => call<[number, number]>('cursor_offset'),
     openMuseChat: () => send('open_muse_chat'),
     exportDiagnostics: () => call<DiagnosticsResult>('export_diagnostics'),
     revealLog: () => send('reveal_log'),

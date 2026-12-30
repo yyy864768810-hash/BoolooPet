@@ -199,7 +199,20 @@ fn validate(raw: &Value, id_hint: &str) -> Result<Value, PackError> {
             .filter(|fps| fps.is_finite() && *fps > 0.0)
             .unwrap_or(8.0);
         let looping = animation.get("loop").and_then(Value::as_bool).unwrap_or(true);
-        animations.insert(name.clone(), json!({ "frames": slots, "fps": fps, "loop": looping }));
+        let mut entry = json!({ "frames": slots, "fps": fps, "loop": looping });
+        // Perch poses declare where the window edge crosses the frame
+        // (anchorX/anchorY, frame fractions); keep them through normalization
+        // or the renderer cannot pin the pose to the edge.
+        for key in ["anchorX", "anchorY"] {
+            if let Some(anchor) = animation
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            {
+                entry[key] = json!(anchor);
+            }
+        }
+        animations.insert(name.clone(), entry);
     }
     if animations.is_empty() {
         return Err(PackError::new("lite.pack.badAnimation", json!({ "detail": "animations" })));

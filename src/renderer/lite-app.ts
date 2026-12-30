@@ -10,6 +10,11 @@
   const mood = document.getElementById('pet-mood') as HTMLDivElement | undefined;
   const affinityChip = document.getElementById('pet-affinity') as HTMLDivElement | undefined;
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  // Weather (a little cloud over her head) draws on its own overlay canvas:
+  // pointer-events none in CSS and absent from the hit test, so rain can
+  // never swallow a click meant for the pet or the desktop.
+  const weatherCanvas = document.getElementById('pet-weather') as HTMLCanvasElement | null;
+  const wctx = weatherCanvas?.getContext('2d') ?? null;
 
   // Every Mac is Retina and Windows machines frequently sit at 125–150%, while the
   // pet is pixel art: the backing store has to match the device pixels or the
@@ -19,6 +24,11 @@
   canvas.width = Math.round(300 * dpr);
   canvas.height = Math.round(300 * dpr);
   ctx.scale(dpr, dpr);
+  if (weatherCanvas && wctx) {
+    weatherCanvas.width = Math.round(300 * dpr);
+    weatherCanvas.height = Math.round(300 * dpr);
+    wctx.scale(dpr, dpr);
+  }
 
   /** Dragging the pet onto a display with another scale changes the ratio live. */
   function syncPixelRatio() {
@@ -29,6 +39,11 @@
     canvas.width = Math.round(300 * next);
     canvas.height = Math.round(300 * next);
     ctx.scale(next, next);
+    if (weatherCanvas && wctx) {
+      weatherCanvas.width = Math.round(300 * next);
+      weatherCanvas.height = Math.round(300 * next);
+      wctx.scale(next, next);
+    }
   }
 
   function artwork(file: string) {
@@ -120,6 +135,45 @@
   let nextKarinaPollAt = 0;
   /** Message ids already announced this session, against an overlapping poll. */
   const seenKarinaIds = new Set<string>();
+  /** The window edge she is draped over, announced by perch.rs. */
+  let perchEdge: LitePerchEdge | null = null;
+  /** Crawling to a new edge: -1 left, 1 right, 0 arrived. */
+  let perchMoving: -1 | 0 | 1 = 0;
+  /** A file drag is hovering over her, waiting to be dropped. */
+  let fileHover = false;
+  let fileHoverSaid = false;
+  /** Smoothed lean towards the cursor while perched (logical px). */
+  let leanX = 0;
+  let leanY = 0;
+  let leanTargetX = 0;
+  let leanTargetY = 0;
+  let lastCursorPollAt = 0;
+  /** Knocking on the frame after a long idle spell, until this instant. */
+  let knockUntil = 0;
+  /** Outfit pose set from config / a Karina message ('' = normal). */
+  let outfitName = '';
+  /** True while she is dozing on an edge late at night (Zzz bubble). */
+  let perchSleepy = false;
+  /** Sitting on the taskbar for a bit (perch.rs sent her there). */
+  let taskbarSit = false;
+  /** Patted too much: hiding behind the frame, ears only, until then. */
+  let shyUntil = 0;
+  const tapTimes: number[] = [];
+  /**
+   * A weather moment: a little cloud over her head for about a minute.
+   * Comes once after startup and again after a long idle spell; the
+   * condition is Changsha's real weather (karina_weather), or a seasonal
+   * guess when Karina has not refreshed the file.
+   */
+  type WeatherKind = KarinaWeather['condition'];
+  let weather: {
+    kind: WeatherKind; startedAt: number; until: number; lastAt: number;
+    particles: Array<{ x: number; y: number; vx: number; vy: number; size: number; rot: number; vr: number }>;
+    spawnCarry: number;
+  } | null = null;
+  let weatherStartupTries = 0;
+  /** Next time she may hum a line to herself. */
+  let nextHumAt = performance.now() + 20 * 60_000;
   let nextDreamAt = 0;
   let dreamUntil = 0;
   let dreamIndex = 0;
@@ -358,8 +412,10 @@
     scheduleFrame();
   }
 
-  function say(line: string, duration = 3600) {
+  function say(line: string, duration = 3600, signStyle = false) {
     if (speechTimer !== null) window.clearTimeout(speechTimer);
+    speech.classList?.toggle('sign', signStyle);
+    speech.classList?.remove('clickable');
     speech.textContent = line;
     speech.hidden = false;
     speechTimer = window.setTimeout(() => { speech.hidden = true; speechTimer = null; }, duration);
@@ -391,6 +447,42 @@
     // The lines are Chinese; an English UI keeps the stock dictionary lines.
     if (liteCurrentLocale() !== 'zh' || Math.random() >= chance) return null;
     return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  const KARINA_CHEER_LINES = [
+    '这手速！Jay 的《双截棍》都没你快。',
+    '敲这么快，GD 都要给你打拍子了。',
+    'aespa 在旁边给你应援，继续继续！',
+    '键盘要冒烟啦，歇一秒再冲。',
+    '这效率，柳智敏看了都要点赞。',
+  ];
+
+  /** A line for whatever was just dropped on her, by file type. */
+  function karinaFileLine(names: string[]): string | null {
+    const ext = (names[0] ?? '').split('.').pop()?.toLowerCase() ?? '';
+    if (['ppt', 'pptx', 'doc', 'docx', 'pdf', 'xls', 'xlsx', 'txt', 'md'].includes(ext)) {
+      return '课件收到，又要学习啦，加油！';
+    }
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)) return '好图，收下啦！';
+    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return '压缩包？里面藏了什么好东西。';
+    if (['mp3', 'flac', 'wav', 'm4a', 'ogg'].includes(ext)) return '新歌？等下放给我听听。';
+    if (['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) return '视频收到，找个时间一起看。';
+    if (['exe', 'msi', 'bat', 'ps1'].includes(ext)) return '程序文件我可不敢乱碰，交给 Karina 检查。';
+    return null;
+  }
+
+  /**
+   * How asleep she is on her edge late at night: 0 before 23:30, ramping
+   * to 1 by midnight, staying asleep until 05:00. The sleep nudge still
+   * fires on its own schedule; this only slows her breathing and brings
+   * out the Zzz bubble once the nudge has had its say.
+   */
+  function lateNightSleepiness(): number {
+    const now = new Date();
+    const minutes = now.getHours() * 60 + now.getMinutes();
+    if (minutes >= 23 * 60 + 30) return Math.min(1, (minutes - (23 * 60 + 30)) / 30);
+    if (minutes < 5 * 60) return 1;
+    return 0;
   }
 
   // ---------- the reminder sign ----------
@@ -431,7 +523,9 @@
     return y >= visibleRect.y + visibleRect.h * BODY_TOP ? 'body' : null;
   }
 
-  function showHearts() {
+  function showHearts(big = false) {
+    hearts.textContent = big ? '♥ ★ ♥ ★' : '♥ ♥';
+    hearts.classList?.toggle('big', big);
     hearts.style.left = `${Math.min(245, visibleRect.x + visibleRect.w * 0.67)}px`;
     hearts.style.top = `${Math.max(35, visibleRect.y)}px`;
     hearts.hidden = false;
@@ -625,6 +719,7 @@
   async function runStandReminder() {
     if (reminderRunning || pressed || dragging || config?.standReminderEnabled === false) return;
     reminderRunning = true;
+    perchEdge = null;
     clickUntil = 0;
     activity();
     let arrived = false;
@@ -647,6 +742,7 @@
   async function runReminder(text: string) {
     if (reminderRunning) return;
     reminderRunning = true;
+    perchEdge = null;
     clickUntil = 0;
     activity();
     try {
@@ -704,6 +800,28 @@
     say('都这个点了……我先打个哈欠，你也准备睡吧，晚安要说到做到哦。', 6000);
   }
 
+  const KARINA_HUM_LINES = [
+    '哼哼……《晴天》的旋律又在脑子里转。',
+    '窗外的麻雀，在电线杆上多嘴～就哼一句。',
+    'BANG BANG BANG，心情要爆炸啦。',
+    'aespa 的新歌，副歌我都会哼了。',
+    '柳智敏同款哼歌服务，不收费。',
+    'GD 的调调，学不来学不来。',
+    'Jay 的歌听多了，走路都带节奏。',
+  ];
+
+  /** Occasionally hum to herself: at most hourly, daytime only, never busy. */
+  function checkHum() {
+    const now = performance.now();
+    if (now < nextHumAt) return;
+    nextHumAt = now + 60 * 60_000;
+    const hour = new Date().getHours();
+    if (hour < 8 || hour >= 23) return;
+    if (!config || pressed || dragging || reminderRunning || flight || tray || toy || eating) return;
+    if (!speech.hidden || signVisible()) return;
+    say(KARINA_HUM_LINES[Math.floor(Math.random() * KARINA_HUM_LINES.length)], 4200);
+  }
+
   /**
    * Messages Karina left in the inbox folder (new aespa / BIGBANG videos, class
    * reminders, …). Polled about every 20 s; the Rust side consumes the file on
@@ -729,11 +847,229 @@
       const announce = () => {
         activity();
         clickUntil = performance.now() + 900;
-        say(String(message.text), 6500);
+        if (message.outfit) {
+          outfitName = String(message.outfit);
+          void window.api.setConfig({ outfit: outfitName }).catch(() => {});
+        }
+        if (message.cheer) showHearts(true);
+        const speak = () => say(String(message.text), 6500, message.sign === true);
+        if (message.peek) {
+          // Crawl to the bottom edge and peek over it first, then speak.
+          window.api.karinaPeek?.();
+          window.setTimeout(speak, 1100);
+        } else {
+          speak();
+        }
       };
       if (index === 0) announce();
       else window.setTimeout(announce, index * 7000);
     });
+  }
+
+  // ---------- weather moments ----------
+  const WEATHER_LINES: Record<WeatherKind, string> = {
+    rain: '长沙下雨啦，Yunny 出门记得带伞，我先撑我的小伞。',
+    snow: '下雪啦！围巾戴好，Yunny 也多穿点。',
+    wind: '好大的风——要被吹跑啦，抓住边框！',
+    thunder: '打雷了！吓我一跳……躲一下躲一下。',
+    sunny: '长沙今天出太阳，晒晒我，毛都蓬松了。',
+    cloudy: '多云天，云飘过来陪我趴一会儿。',
+  };
+
+  /** The pose a weather moment wants, or null to keep the current one. */
+  function weatherPoseName(now: number): string | null {
+    if (!weather) return null;
+    if (weather.kind === 'thunder') {
+      // Startled for the first flashes, then umbrella up for the rain.
+      return now - weather.startedAt < 11_000 ? 'scared' : 'outfit-umbrella-idle';
+    }
+    if (weather.kind === 'rain') return 'outfit-umbrella-idle';
+    if (weather.kind === 'snow') return 'outfit-scarf-idle';
+    return null;
+  }
+
+  /**
+   * Start a weather moment if she is free to enjoy it. `startup` retries a
+   * few times while she settles; the idle trigger just tries once.
+   */
+  async function startWeather(source: 'startup' | 'idle') {
+    if (weather) return;
+    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
+        tray || toy || eating) {
+      if (source === 'startup' && weatherStartupTries++ < 5) {
+        window.setTimeout(() => void startWeather('startup'), 20_000);
+      }
+      return;
+    }
+    let kind: WeatherKind = 'cloudy';
+    let temp: number | null = null;
+    try {
+      const result = await window.api.karinaWeather?.();
+      if (result?.condition) {
+        kind = result.condition;
+        temp = typeof result.temp_c === 'number' ? result.temp_c : null;
+      }
+    } catch (error) {
+      // An older backend without the command: a passing cloud still works.
+      console.error('[lite-app] karina weather:', error);
+    }
+    if (weather || pressed || dragging || reminderRunning || flight) return;
+    const now = performance.now();
+    weather = {
+      kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
+      lastAt: now, particles: [], spawnCarry: 0,
+    };
+    if (liteCurrentLocale() === 'zh' && speech.hidden && !signVisible()) {
+      const line = WEATHER_LINES[kind];
+      say(temp !== null ? `${line}（现在 ${Math.round(temp)}°C）` : line, 6000);
+    }
+    scheduleFrame();
+  }
+
+  /** Draw the cloud and its weather over her head; ends the moment on time. */
+  function drawWeather(now: number) {
+    if (!wctx) return;
+    wctx.clearRect(0, 0, 300, 300);
+    if (!weather) return;
+    if (now >= weather.until) { weather = null; return; }
+    const kind = weather.kind;
+    const elapsed = (now - weather.startedAt) / 1000;
+    const remain = (weather.until - now) / 1000;
+    const fade = Math.min(1, elapsed / 1.5, remain / 4);
+    const dt = Math.min(0.05, Math.max(0, (now - weather.lastAt) / 1000));
+    weather.lastAt = now;
+    // The cloud follows her head; perched on the bottom edge there is no
+    // room above, so it slides to the side with space instead.
+    let cx = visibleRect.x + visibleRect.w / 2;
+    let cy = visibleRect.y - 26;
+    if (cy < 36) {
+      cy = 40;
+      cx = visibleRect.x > 110 ? visibleRect.x - 6 : visibleRect.x + visibleRect.w + 6;
+    }
+    cx = Math.max(62, Math.min(238, cx)) + (kind === 'wind' ? Math.sin(now / 420) * 14 : Math.sin(now / 1600) * 4);
+    cy += Math.sin(now / 1100) * 2.5;
+    const g = wctx;
+    g.save();
+    g.globalAlpha = fade;
+    if (kind === 'sunny') {
+      // A little sun with slow rays and a warm halo instead of a cloud.
+      const glow = g.createRadialGradient(cx, cy, 4, cx, cy, 52);
+      glow.addColorStop(0, 'rgba(255,214,110,0.55)');
+      glow.addColorStop(1, 'rgba(255,214,110,0)');
+      g.fillStyle = glow;
+      g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = 'rgba(245,176,65,0.9)';
+      g.lineWidth = 3;
+      g.lineCap = 'round';
+      for (let i = 0; i < 8; i++) {
+        const angle = now / 4000 + i * Math.PI / 4;
+        const r1 = 21, r2 = 27 + Math.sin(now / 500 + i) * 2.5;
+        g.beginPath();
+        g.moveTo(cx + Math.cos(angle) * r1, cy + Math.sin(angle) * r1);
+        g.lineTo(cx + Math.cos(angle) * r2, cy + Math.sin(angle) * r2);
+        g.stroke();
+      }
+      g.fillStyle = '#ffd66e';
+      g.beginPath(); g.arc(cx, cy, 17, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#ffe9a8';
+      g.beginPath(); g.arc(cx - 4, cy - 4, 11, 0, Math.PI * 2); g.fill();
+    } else {
+      // The cloud: a cluster of soft ellipses, darker for rain/thunder.
+      const dark = kind === 'rain' || kind === 'thunder';
+      const puffs: Array<[number, number, number, number]> = [
+        [-30, 4, 24, 13], [-12, -6, 27, 17], [10, -8, 29, 18], [30, 3, 23, 12], [0, 5, 34, 14],
+      ];
+      g.fillStyle = dark ? 'rgba(118,130,150,0.96)' : 'rgba(248,251,255,0.97)';
+      for (const [dx, dy, rx, ry] of puffs) {
+        g.beginPath(); g.ellipse(cx + dx, cy + dy, rx, ry, 0, 0, Math.PI * 2); g.fill();
+      }
+      g.fillStyle = dark ? 'rgba(150,162,182,0.9)' : 'rgba(255,255,255,0.95)';
+      for (const [dx, dy, rx, ry] of puffs.slice(1, 4)) {
+        g.beginPath(); g.ellipse(cx + dx - 3, cy + dy - 5, rx * 0.72, ry * 0.72, 0, 0, Math.PI * 2); g.fill();
+      }
+    }
+    // Thunder flashes: a bolt under the cloud plus a brief white wash.
+    if (kind === 'thunder') {
+      const flashAt = [1.2, 4.5, 9, 26, 48];
+      const flash = flashAt.reduce((best, at) => {
+        const age = elapsed - at;
+        return age >= 0 && age < 0.45 ? Math.max(best, 1 - age / 0.45) : best;
+      }, 0);
+      if (flash > 0) {
+        g.fillStyle = `rgba(255,255,235,${0.35 * flash})`;
+        g.fillRect(0, 0, 300, 300);
+        g.fillStyle = `rgba(255,214,64,${0.95 * flash})`;
+        g.beginPath();
+        g.moveTo(cx + 4, cy + 12);
+        g.lineTo(cx - 8, cy + 38);
+        g.lineTo(cx + 1, cy + 38);
+        g.lineTo(cx - 6, cy + 62);
+        g.lineTo(cx + 12, cy + 32);
+        g.lineTo(cx + 3, cy + 32);
+        g.lineTo(cx + 13, cy + 12);
+        g.closePath(); g.fill();
+      }
+    }
+    // Particles, spawned under the cloud and kept to her patch of sky.
+    const raining = kind === 'rain' || (kind === 'thunder' && elapsed > 9);
+    const rate = raining ? 90 : kind === 'snow' ? 26 : kind === 'wind' ? 14 : 0;
+    weather.spawnCarry += rate * dt;
+    while (weather.spawnCarry >= 1 && weather.particles.length < 220) {
+      weather.spawnCarry -= 1;
+      const x = cx - 52 + Math.random() * 104;
+      if (raining) {
+        weather.particles.push({ x, y: cy + 12, vx: -26, vy: 215 + Math.random() * 70, size: 7 + Math.random() * 6, rot: 0, vr: 0 });
+      } else if (kind === 'snow') {
+        weather.particles.push({ x, y: cy + 12, vx: -8 + Math.random() * 16, vy: 26 + Math.random() * 22, size: 1.6 + Math.random() * 2.2, rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 2 });
+      } else if (kind === 'wind') {
+        weather.particles.push({ x: cx - 78, y: cy - 6 + Math.random() * 86, vx: 130 + Math.random() * 90, vy: -6 + Math.random() * 16, size: 3 + Math.random() * 3.5, rot: Math.random() * 6.28, vr: 3 + Math.random() * 5 });
+      }
+    }
+    const floor = Math.min(296, visibleRect.y + visibleRect.h + 6);
+    weather.particles = weather.particles.filter(p => {
+      p.x += p.vx * dt + (kind === 'snow' ? Math.sin(now / 480 + p.rot * 4) * 14 * dt : 0);
+      p.y += p.vy * dt;
+      p.rot += p.vr * dt;
+      return p.y < floor && p.x > -16 && p.x < 316;
+    });
+    for (const p of weather.particles) {
+      if (raining) {
+        g.strokeStyle = 'rgba(96,150,220,0.75)';
+        g.lineWidth = 1.6;
+        g.lineCap = 'round';
+        g.beginPath();
+        g.moveTo(p.x, p.y);
+        g.lineTo(p.x - p.size * 0.22, p.y + p.size);
+        g.stroke();
+      } else if (kind === 'snow') {
+        g.fillStyle = 'rgba(255,255,255,0.95)';
+        g.beginPath(); g.arc(p.x, p.y, p.size, 0, Math.PI * 2); g.fill();
+      } else if (kind === 'wind') {
+        // A little leaf tumbling past on the gust.
+        g.save();
+        g.translate(p.x, p.y);
+        g.rotate(p.rot);
+        g.fillStyle = 'rgba(126,184,96,0.9)';
+        g.beginPath(); g.ellipse(0, 0, p.size, p.size * 0.45, 0, 0, Math.PI * 2); g.fill();
+        g.restore();
+      }
+    }
+    // Wind streaks curling around the cloud.
+    if (kind === 'wind') {
+      g.strokeStyle = 'rgba(170,200,230,0.8)';
+      g.lineWidth = 2;
+      g.lineCap = 'round';
+      for (let i = 0; i < 3; i++) {
+        const y = cy - 12 + i * 17 + Math.sin(now / 300 + i * 2) * 3;
+        const x = cx - 62 + ((now / 6 + i * 47) % 124);
+        g.beginPath();
+        g.moveTo(x, y);
+        g.quadraticCurveTo(x + 16, y - 5, x + 32, y);
+        g.stroke();
+      }
+    }
+    g.restore();
+    poseWake = Math.min(poseWake, now + 50);
   }
 
   // ---------- the user's own reminders ----------
@@ -1379,6 +1715,7 @@
       checkReminders();
       checkHunger();
       checkSleepNudge();
+      checkHum();
       void pollKarinaMessages();
     }
     const now = performance.now();
@@ -1488,6 +1825,7 @@
       hungerAt = performance.now();
     }
     document.body.style.opacity = String(Math.max(0.5, Math.min(1, Number(next.opacity) || 1)));
+    outfitName = typeof next.outfit === 'string' ? next.outfit : '';
     // Perching owns the window position (perch.rs follows the foreground
     // window), so a walk in progress has to end when it is switched on.
     if (!next.autoMove || next.perchOnWindow) stopWalking();
@@ -1519,7 +1857,7 @@
    * `sleep` — a thrown pet is very much awake.
    */
   function updateDream(state: 'idle' | 'walk' | 'sleep' | 'click' | 'held' | 'thrown', now: number) {
-    if (state !== 'sleep') {
+    if (state !== 'sleep' && !perchSleepy) {
       dream.hidden = true;
       nextDreamAt = 0;
       dreamUntil = 0;
@@ -1528,7 +1866,8 @@
     if (!nextDreamAt) nextDreamAt = now + 1200;
     if (now >= nextDreamAt && speech.hidden) {
       const dreams = ['🐟', '⭐', '💤', '🧶'];
-      dream.textContent = dreams[dreamIndex++ % dreams.length];
+      dream.textContent = perchSleepy && state !== 'sleep'
+        ? '💤' : dreams[dreamIndex++ % dreams.length];
       dreamUntil = now + 1700;
       nextDreamAt = now + 5000;
     }
@@ -1742,7 +2081,7 @@
 
     ctx.save();
     // Bulu has a painted sleeping pose. Fading it would tint the fur with the desktop.
-    ctx.globalAlpha = state === 'sleep' && target !== 'bulu' ? 0.78 : 1;
+    ctx.globalAlpha = state === 'sleep' && target !== 'bulu' && !perchEdge ? 0.78 : 1;
     if (target === 'bulu') {
       drawBulu(now, state, action, walkElapsed, gaitRateNow, shiftX, shiftY);
     } else if (target === 'custom' && custom) {
@@ -1775,17 +2114,42 @@
       // declare of that name wins over it. A pack without `wave` therefore still
       // walks and sleeps normally instead of freezing on a missing clip.
       const definition = pack.entry.manifest;
+      // Draped over a window edge (perch.rs chose it): the perch pose wins
+      // over idle/sleep/click, but never over being carried, thrown, fed,
+      // played with, or a care action. Crawling to a new edge walks.
+      const shy = now < shyUntil && !action && state !== 'held' && state !== 'thrown'
+        && !!litePackAnimation(definition, 'perch-bottom');
+      const perchName = shy ? 'perch-bottom'
+        : perchEdge && !action && !eating && !tray && !toy && !reminderRunning
+        && state !== 'held' && state !== 'thrown' && !perchMoving
+        ? litePackPerchAnimation(definition, perchEdge) : null;
+      perchSleepy = !!perchName && lateNightSleepiness() > 0.3;
       // Carried / airborne outranks a care action the pack may also declare:
       // a wave that started a frame before the grab must not hide the held pose.
+      // A file hovering over her gets the reaching (click) pose.
+      // A weather moment dresses her for it (umbrella / scarf / startled),
+      // standing under her little cloud; it ends and the perch pose returns.
+      const weatherPose = !action && !eating && !tray && !toy && !reminderRunning
+        ? weatherPoseName(now) : null;
       const wanted = state === 'held' || state === 'thrown' ? litePackStateName(state)
-        : action ? action.kind : litePackStateName(state);
-      const name = litePackAnimationName(definition, wanted) ?? '';
+        : perchMoving ? 'walk'
+        : fileHover && !action && !eating ? 'click'
+        : weatherPose && litePackAnimation(definition, weatherPose) ? weatherPose
+        : perchName ?? (taskbarSit && !action && !eating && !tray && !toy ? 'sleep'
+        : action ? action.kind : litePackStateName(state));
+      // An outfit swaps in its own variant of the pose when the pack
+      // declares one (`outfit-scarf-perch-top`, `outfit-scarf-idle`, …);
+      // poses without a variant keep the normal art.
+      const outfitWanted = outfitName ? `outfit-${outfitName}-${wanted}` : '';
+      const name = litePackAnimationName(definition,
+        outfitWanted && litePackAnimation(definition, outfitWanted) ? outfitWanted : wanted) ?? '';
       if (name !== packAnimation) { packAnimation = name; packAnimationStartedAt = now; }
       const animation = name ? litePackAnimation(definition, name) : null;
       if (animation) {
         // A walk is measured from the start of the walk (the gait's clock), every
         // other animation from the moment it was selected.
-        const elapsed = state === 'walk' ? walkElapsed : now - packAnimationStartedAt;
+        const elapsed = state === 'walk' || perchMoving ? walkElapsed || now - packAnimationStartedAt
+          : now - packAnimationStartedAt;
         const frameIndex = litePackFrameIndex(animation, elapsed);
         if (animation.frames.length > 1 && (animation.loop !== false || frameIndex < animation.frames.length - 1)) {
           const ms = 1000 / (Number(animation.fps) > 0 ? Number(animation.fps) : 8);
@@ -1795,18 +2159,97 @@
         const frame = litePackFrameRect(definition, slot);
         const fit = Math.min(148 / frame.w, 148 / frame.h) * sizeScale * (Number(definition.sprite.scale) || 1);
         const width = frame.w * fit, height = frame.h * fit;
-        const x = 150 - width / 2 + shiftX, y = 293 - height + bob + shiftY;
+        let x = 150 - width / 2 + shiftX, y = 293 - height + bob + shiftY;
         ctx.imageSmoothingEnabled = true;
-        if (facing > 0) {
-          ctx.translate(300, 0); ctx.scale(-1, 1);
+        if (perchName && wanted === perchName) {
+          // Pin the pose's anchor (where the edge crosses the art) to the
+          // logical point perch.rs positioned on the window edge, then
+          // breathe around it: a slow rise/fall, a tail-wag sway, a lean
+          // towards the cursor, and a squash when patted. The side pose is
+          // drawn peeking from the left; the right edge mirrors it.
+          const mirrored = !shy && perchEdge === 'right';
+          const anchor = litePackPerchAnchor(definition, perchName, false);
+          // Shy: sunk behind the frame, clipped so only her ears show.
+          const anchorTargetY = shy ? 255 : 210;
+          x = 150 - anchor.x * width;
+          y = anchorTargetY - anchor.y * height;
+          if (shy) {
+            ctx.beginPath();
+            ctx.rect(0, 0, 300, 196);
+            ctx.clip();
+          }
+          if (now - lastCursorPollAt > 300) {
+            lastCursorPollAt = now;
+            void window.api.cursorOffset?.().then(([dx, dy]) => {
+              const far = Math.abs(dx) > 700 || Math.abs(dy) > 700;
+              leanTargetX = far ? 0 : Math.max(-1, Math.min(1, dx / 500)) * 4;
+              leanTargetY = far ? 0 : Math.max(-1, Math.min(1, dy / 500)) * 2;
+            }).catch(() => {});
+          }
+          leanX += (leanTargetX - leanX) * 0.08;
+          leanY += (leanTargetY - leanY) * 0.08;
+          const sleepy = lateNightSleepiness();
+          const breath = Math.sin(now / (900 + sleepy * 900));
+          let scaleX = 1 - 0.008 * breath;
+          let scaleY = 1 + 0.013 * breath;
+          let rotation = 0.008 * Math.sin(now / 620) + leanX * 0.004;
+          if (clickUntil > now) {
+            // Patted while draped: a melting squash instead of a pose swap.
+            const pat = Math.sin(Math.PI * Math.min(1, (clickUntil - now) / 580));
+            scaleX += 0.035 * pat;
+            scaleY -= 0.045 * pat;
+            rotation += 0.02 * pat;
+          }
+          if (now < knockUntil) {
+            rotation += 0.018 * Math.sin(now / 42);
+          }
+          if (weather?.kind === 'wind') {
+            rotation += 0.03 * Math.sin(now / 380);
+          }
+          ctx.translate(150 + leanX, anchorTargetY + leanY);
+          ctx.rotate(rotation);
+          ctx.scale(scaleX, scaleY);
+          ctx.translate(-150, -anchorTargetY);
+          if (mirrored) {
+            ctx.translate(300, 0); ctx.scale(-1, 1);
+          }
+          ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
+          visibleRect = { x: mirrored ? 300 - (x + width) : x, y, w: width, h: height };
+          poseWake = now + 50;
+        } else if (taskbarSit && wanted === 'sleep') {
+          // Sitting on the taskbar's top edge (anchor point again), legs
+          // swinging: a gentle sway around the seat.
+          y = 210 - height * 735 / 768;
+          ctx.translate(150, 210);
+          ctx.rotate(0.022 * Math.sin(now / 640));
+          ctx.translate(-150, -210);
+          if (facing > 0) {
+            ctx.translate(300, 0); ctx.scale(-1, 1);
+          }
+          ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
+          visibleRect = { x, y, w: width, h: height };
+          poseWake = now + 50;
+        } else {
+          // Startled by thunder she trembles; in wind she sways on her feet.
+          if (weatherPoseName(now) === 'scared' && wanted === 'scared') {
+            ctx.translate(Math.sin(now / 26) * 1.7, Math.abs(Math.sin(now / 34)) * 1.2);
+          } else if (weather?.kind === 'wind') {
+            ctx.translate(150, 293);
+            ctx.rotate(0.028 * Math.sin(now / 420));
+            ctx.translate(-150, -293);
+          }
+          if (facing > 0) {
+            ctx.translate(300, 0); ctx.scale(-1, 1);
+          }
+          leanForFlight(state, x + width / 2, y + height / 2, facing > 0);
+          ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
+          visibleRect = { x, y, w: width, h: height };
         }
-        leanForFlight(state, x + width / 2, y + height / 2, facing > 0);
-        ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
-        visibleRect = { x, y, w: width, h: height };
       }
     }
     ctx.restore();
     drawCare(now);
+    drawWeather(now);
     updateDream(state, now);
     updateMood(now);
     // The sign follows the pet instead of being pinned to wherever it arrived.
@@ -1846,6 +2289,8 @@
     if (walkUntil > now || clickUntil > now) return true;
     if (activeAction && now < activeAction.started + activeAction.duration) return true;
     if (tray || eating || toy) return true;
+    if (perchEdge || perchMoving || fileHover || taskbarSit || now < knockUntil || now < shyUntil) return true;
+    if (weather) return true;
     return false;
   }
 
@@ -1982,6 +2427,8 @@
   (window as unknown as { __boolooVisualBounds: () => PetBox }).__boolooVisualBounds = motionBox;
 
   window.api.onFileDrop(({ paths, position }) => {
+    fileHover = false;
+    fileHoverSaid = false;
     if (config?.fileDropReactions === false || !Array.isArray(paths) || paths.length === 0 ||
         !position || !Number.isFinite(position.x) || !Number.isFinite(position.y)) return;
     const scale = window.devicePixelRatio || 1;
@@ -2005,7 +2452,10 @@
         if (!result) return;
         window.setTimeout(() => {
           if (result.copied > 0) {
-            say(`收到啦，${result.copied} 个文件已经转交给 Karina 📩`, 4200);
+            const flavour = karinaFileLine(result.names ?? paths);
+            say(flavour
+              ? `${flavour}（${result.copied} 个文件已转交 Karina 📩）`
+              : `收到啦，${result.copied} 个文件已经转交给 Karina 📩`, 4200);
           } else {
             say('这个我收不了……文件夹或者太大的文件不行哦。', 4200);
           }
@@ -2016,6 +2466,69 @@
     })();
   });
   window.api.onPetAction(playAction);
+  window.api.onPerchEdge?.((edge) => {
+    if (edge.startsWith('moving:')) {
+      perchMoving = edge.endsWith('left') ? -1 : 1;
+      facing = perchMoving;
+      taskbarSit = false;
+    } else {
+      perchMoving = 0;
+      taskbarSit = edge === 'taskbar';
+      perchEdge = edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right'
+        ? edge : null;
+    }
+    scheduleFrame();
+  });
+  window.api.onFileDragHover?.((hovering, position) => {
+    let over = hovering;
+    if (hovering && position && Number.isFinite(position.x)) {
+      const scale = window.devicePixelRatio || 1;
+      over = hit(position.x / scale, position.y / scale);
+    }
+    if (over && !fileHover && !fileHoverSaid) {
+      fileHoverSaid = true;
+      say('放这儿，我转交给 Karina 📩', 3000);
+    }
+    if (!hovering) fileHoverSaid = false;
+    fileHover = over;
+    scheduleFrame();
+  });
+  window.api.onTypingCheer?.(() => {
+    if (!config || pressed || dragging || reminderRunning || flight || tray || toy || eating) return;
+    if (liteCurrentLocale() !== 'zh') return;
+    showHearts();
+    say(KARINA_CHEER_LINES[Math.floor(Math.random() * KARINA_CHEER_LINES.length)], 3800);
+  });
+  window.api.onIdleCheck?.(() => {
+    if (!config || pressed || dragging || reminderRunning || flight) return;
+    knockUntil = performance.now() + 1400;
+    say('Yunny，还在吗？敲敲边框找你……', 5200);
+    scheduleFrame();
+    // A long idle spell also earns a weather moment once the knock has had
+    // its say; the idle timer re-arms only after Yunny is active again, so
+    // this cannot repeat back to back.
+    window.setTimeout(() => void startWeather('idle'), 7000);
+  });
+  window.api.onWakeGreeting?.(() => {
+    if (!config || pressed || dragging || reminderRunning || flight) return;
+    activity();
+    playAction('stretch');
+    const hour = new Date().getHours();
+    say(hour >= 5 && hour < 11 ? '早安，Yunny！伸个懒腰，今天也加油。'
+      : hour >= 11 && hour < 18 ? '回来啦！我刚睡醒，伸个懒腰。'
+      : '晚上好，Yunny。等你好久啦。', 5200);
+  });
+  window.api.onClipboardLong?.(() => {
+    if (!config || pressed || dragging || reminderRunning || flight) return;
+    say('复制了好长一段……要我帮你总结吗？点我打开聊天。', 7000);
+    speech.classList?.add('clickable');
+  });
+  speech.addEventListener?.('click', () => {
+    if (!speech.classList.contains('clickable')) return;
+    speech.classList?.remove('clickable');
+    speech.hidden = true;
+    window.api.openMuseChat?.();
+  });
   // The right-click menu and the settings panel both reach the pet through this
   // one event; the payload is "tray", "toy" or "feed:<id>".
   window.api.onPetCare((action) => {
@@ -2045,7 +2558,7 @@
     sampleDrag(event.screenX, event.screenY);
     if (event.buttons === 0) { release(); return; }
     if (!dragging && Math.hypot(event.screenX - pressAt.x, event.screenY - pressAt.y) > 5) {
-      dragging = true; activity(); canvas.style.cursor = 'grabbing';
+      dragging = true; perchEdge = null; activity(); canvas.style.cursor = 'grabbing';
       const initialDx = event.screenX - pressAt.x;
       if (Math.abs(initialDx) >= 2) facing = initialDx < 0 ? -1 : 1;
       lastDragScreenX = event.screenX;
@@ -2129,6 +2642,16 @@
     noteTapMoment();
     clickUntil = now + 580;
     activity();
+    // Patted a lot in a short burst: she gets shy and hides behind the
+    // frame with just her ears showing for a few seconds.
+    tapTimes.push(now);
+    while (tapTimes.length && now - tapTimes[0] > 10_000) tapTimes.shift();
+    if (tapTimes.length >= 8 && now >= shyUntil) {
+      tapTimes.length = 0;
+      shyUntil = now + 4500;
+      say('别摸啦……害羞了，先躲一下。', 3600);
+      scheduleFrame();
+    }
     const double = now - lastTapAt < DOUBLE_TAP_MS;
     lastTapAt = now;
     // A tap during a play session always goes to the toy, so the session ends
@@ -2176,6 +2699,8 @@
       if (config?.updateAutoCheck === false) return;
       void checkForUpdates();
     }, 9000);
+    // One weather moment after every startup, once she has settled.
+    window.setTimeout(() => void startWeather('startup'), 6000);
     scheduleFrame();
   }).catch((error) => {
     (window as unknown as Record<string, unknown>).__petError = `config: ${String(error)}`;
