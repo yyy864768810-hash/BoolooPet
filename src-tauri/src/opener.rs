@@ -14,6 +14,9 @@
 /// The project's public repository.
 const PROJECT_URL: &str = "https://github.com/Aceeee2077/BoolooPet";
 
+/// The Muse chat a double-tap on the pet opens.
+const MUSE_CHAT_URL: &str = "https://muse.ai";
+
 #[cfg(target_os = "windows")]
 fn launch(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
@@ -81,9 +84,16 @@ pub fn open_project_page() -> Result<(), String> {
     launch(PROJECT_URL)
 }
 
+/// Double-tapping the pet opens the Muse chat. Same contract as the project
+/// page: the address is a constant here and the command takes no arguments.
+#[tauri::command]
+pub fn open_muse_chat() -> Result<(), String> {
+    launch(MUSE_CHAT_URL)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PROJECT_URL;
+    use super::{MUSE_CHAT_URL, PROJECT_URL};
 
     #[test]
     fn the_button_points_at_this_repository() {
@@ -91,5 +101,11 @@ mod tests {
         // The renderer never supplies the address, so an https prefix here is the
         // whole security story of this command.
         assert!(PROJECT_URL.starts_with("https://"));
+    }
+
+    #[test]
+    fn the_double_tap_points_at_muse() {
+        assert_eq!(MUSE_CHAT_URL, "https://muse.ai");
+        assert!(MUSE_CHAT_URL.starts_with("https://"));
     }
 }

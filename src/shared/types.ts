@@ -120,6 +120,27 @@ interface PetFileDrop {
   position: { x: number; y: number };
 }
 
+/**
+ * Outcome of handing dropped files to Karina: Rust copies them into
+ * `Desktop/Karina收件箱/` (see src-tauri/src/karina.rs). `skipped` counts the
+ * folders, oversized files and unreadable paths that were left behind.
+ */
+interface KarinaInboxResult {
+  copied: number;
+  skipped: number;
+  names: string[];
+}
+
+/**
+ * One message Karina left for the pet in `Desktop/Karina收件箱/messages.json`.
+ * The poll consumes the file, so each message is announced exactly once; `id`
+ * lets the renderer drop a duplicate if a poll ever overlaps.
+ */
+interface KarinaMessage {
+  id: string;
+  text: string;
+}
+
 /** i18n dictionary value: a string, or an array (e.g. the click speech lines) */
 type I18nValue = string | string[];
 
@@ -378,6 +399,12 @@ interface AppConfig {
   reminders?: PetReminder[];
   /** Let the pet react to CPU / memory / battery state (see `getSystemLoad`). */
   loadAwareness?: boolean;
+  /**
+   * Sit on the foreground window's top edge and follow it (Windows only, see
+   * src-tauri/src/perch.rs). While on, the pet does not auto-walk. Missing in
+   * older config files, which reads as off.
+   */
+  perchOnWindow?: boolean;
   /** Active built-in skin id or imported PetPack id. */
   currentPetId: string;
   /** Pet skin */
@@ -646,6 +673,22 @@ interface PetApi {
    * so the page cannot use it to launch arbitrary links.
    */
   openProjectPage(): void;
+  /**
+   * Copy files dropped on the pet into `Desktop/Karina收件箱/` so Karina can
+   * pick them up. Folders and oversized files are skipped, not copied.
+   */
+  karinaInboxDrop(paths: string[]): Promise<KarinaInboxResult>;
+  /**
+   * Take any messages Karina left in the inbox (`messages.json`). The file is
+   * consumed by the read, so a message is returned once; a missing or broken
+   * file simply answers with an empty list.
+   */
+  karinaMessagesPoll(): Promise<KarinaMessage[]>;
+  /**
+   * Open the Muse chat (https://muse.ai) in the default browser. Like
+   * `openProjectPage`, the address lives in Rust and takes no arguments.
+   */
+  openMuseChat(): void;
   /**
    * Bundle the local log plus an environment snapshot into a folder the user
    * picks, ready to attach to a bug report.

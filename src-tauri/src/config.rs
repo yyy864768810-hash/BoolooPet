@@ -61,6 +61,9 @@ pub fn defaults() -> Value {
         "achievements": { "unlocked": {}, "counters": {} },
         "hourlyChime": true,
         "autoMove": true,
+        // Sit on the foreground window's top edge (Windows only, perch.rs).
+        // Off by default: it takes over the pet's position, which is a choice.
+        "perchOnWindow": false,
         "fileDropReactions": true,
         "standReminderEnabled": true,
         "standReminderMinutes": 5,
@@ -85,8 +88,11 @@ pub fn defaults() -> Value {
         "petScale": 1,
         "stayOnOneDisplay": true,
         "snapToEdge": false,
-        "updateAutoCheck": true,
-        "updateAutoDownload": true,
+        // This fork carries its own features; auto-updating would replace it
+        // with the upstream build and lose them, so both start off. The
+        // settings panel can still check manually.
+        "updateAutoCheck": false,
+        "updateAutoDownload": false,
         "updateChannel": "stable",
         // The update check is the one request that has to work from behind a
         // corporate proxy, so both knobs live here rather than in a UI nobody

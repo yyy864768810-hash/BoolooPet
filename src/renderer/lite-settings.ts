@@ -27,6 +27,7 @@
   const size = $<HTMLInputElement>('pet-size');
   const opacity = $<HTMLInputElement>('opacity');
   const autoMove = $<HTMLInputElement>('auto-move');
+  const perchOnWindow = $<HTMLInputElement>('perch-on-window');
   const snapToEdge = $<HTMLInputElement>('snap-to-edge');
   const customOutline = $<HTMLInputElement>('custom-outline');
   const fileDropReactions = $<HTMLInputElement>('file-drop-reactions');
@@ -994,6 +995,7 @@
     $<HTMLOutputElement>('size-value').textContent = `${Math.round(Number(size.value) * 100)}%`;
     $<HTMLOutputElement>('opacity-value').textContent = `${Math.round(Number(opacity.value) * 100)}%`;
     autoMove.checked = !!cfg.autoMove;
+    perchOnWindow.checked = cfg.perchOnWindow === true;
     snapToEdge.checked = cfg.snapToEdge === true;
     customOutline.checked = cfg.customOutline === true;
     fileDropReactions.checked = cfg.fileDropReactions !== false;
@@ -1148,6 +1150,7 @@
     });
   }
   autoMove.addEventListener('change', () => void window.api.setConfig({ autoMove: autoMove.checked }));
+  perchOnWindow.addEventListener('change', () => void window.api.setConfig({ perchOnWindow: perchOnWindow.checked }));
   snapToEdge.addEventListener('change', () => void window.api.setConfig({ snapToEdge: snapToEdge.checked }));
   customOutline.addEventListener('change', () => void window.api.setConfig({ customOutline: customOutline.checked }));
   fileDropReactions.addEventListener('change', () => void window.api.setConfig({ fileDropReactions: fileDropReactions.checked }));

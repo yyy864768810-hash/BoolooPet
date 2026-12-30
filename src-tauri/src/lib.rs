@@ -13,9 +13,11 @@ mod config;
 mod cutout;
 mod custom;
 mod i18n;
+mod karina;
 mod load;
 mod logfile;
 mod opener;
+mod perch;
 mod petpack;
 mod tray;
 mod updater;
@@ -321,6 +323,9 @@ pub fn run() {
                 return Err(error.into());
             }
             window::spawn_position_saver(app.handle());
+            // Follows the foreground window while `perchOnWindow` is on
+            // (a no-op elsewhere, and idle while the setting is off).
+            perch::spawn_perch(app.handle());
 
             // Safety net: the pet window starts hidden and is revealed by
             // show_pet_window once the renderer is up. If that never happens (boot
@@ -374,6 +379,9 @@ pub fn run() {
             updater::update_install_when_ready,
             load::system_load,
             opener::open_project_page,
+            opener::open_muse_chat,
+            karina::karina_inbox_drop,
+            karina::karina_messages_poll,
             custom::custom_get,
             custom::custom_pick_preview,
             custom::custom_cutout_preview,

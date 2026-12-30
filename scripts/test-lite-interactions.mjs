@@ -13,6 +13,10 @@ let locale = 'zh';
 let configChanged;
 let actionReceived;
 let careReceived;
+let fileDropReceived;
+const inboxDrops = [];
+const karinaMessages = [];
+let museChatOpens = 0;
 let updateState;
 let frame;
 let lastDraw;
@@ -73,7 +77,12 @@ const api = {
   },
   onPetAction: callback => { actionReceived = callback; },
   onPetCare: callback => { careReceived = callback; },
-  onFileDrop: () => () => {},
+  onFileDrop: callback => { fileDropReceived = callback; return () => {}; },
+  // Karina's inbox relay: dropped files are handed over, messages she left
+  // are announced once, and a double tap opens the Muse chat.
+  karinaInboxDrop: async (paths) => { inboxDrops.push(paths); return { copied: paths.length, skipped: 0, names: paths }; },
+  karinaMessagesPoll: async () => karinaMessages.splice(0),
+  openMuseChat: () => { museChatOpens++; },
   setClickThrough() {}, autoMoveStop() {}, autoMoveStart() {},
   dragBegin() {}, dragMove() {}, dragEnd() {},
   getWindowPosition: async () => [100, 100],
@@ -145,6 +154,7 @@ vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-care.js'), 
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-gait.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-pack.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-throw.js'), 'utf8'), context);
+vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-file-reaction.js'), 'utf8'), context);
 // The pet loop's two pure helpers: the chime's next hour / reminder bounds and
 // the sticker outline it stamps from a cutout.
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-pet-timing.js'), 'utf8'), context);
@@ -213,7 +223,8 @@ for (const x of [110, 135, 115, 140]) {
   clock += 50;
   canvasEvents.get('mousemove')({ offsetX: x, offsetY: 175, buttons: 0 });
 }
-assert.equal(speech.textContent, '好舒服呀～');
+// The stock line, or one of Karina's own lines (Jay / GD / aespa jokes).
+assert.match(speech.textContent, /好舒服呀～|Jay|GD|BIGBANG|aespa|柳智敏|鼠标|摸|晴天/);
 assert.equal(hearts.hidden, false);
 
 // Regression: the pet is click-through unless the hit test finds its pixels. The
@@ -268,7 +279,9 @@ clock += 400;
 tap(120, 175);
 clock += 100;
 tap(120, 175);
-assert.equal(speech.textContent, '嘿嘿，我也喜欢你！', 'two quick taps should be read as affection');
+assert.match(speech.textContent, /嘿嘿，我也喜欢你！|Jay|GD|BIGBANG|aespa|柳智敏|鼠标|摸|晴天/,
+  'two quick taps should be read as affection');
+assert.equal(museChatOpens, 1, 'a double tap should open the Muse chat');
 assert.equal(hearts.hidden, false, 'a double tap should show hearts');
 assert.equal(browser.__boolooLiteState().action, 'wave', 'a double tap should wave');
 frame(clock += 2600);
@@ -288,7 +301,8 @@ for (const x of [110, 135, 115, 140]) {
   clock += 50;
   canvasEvents.get('mousemove')({ offsetX: x, offsetY: 270, buttons: 0 });
 }
-assert.equal(speech.textContent, '呼噜噜……背上也舒服～', 'stroking the back should purr');
+assert.match(speech.textContent, /呼噜噜……背上也舒服～|Jay|GD|BIGBANG|aespa|柳智敏|鼠标|摸|晴天/,
+  'stroking the back should purr');
 assert.equal(browser.__boolooLiteState().action, 'groom', 'a stroked back makes the pet groom');
 frame(clock += 2600);
 
@@ -334,7 +348,11 @@ assert.equal(dream.hidden, true, 'interaction should dismiss the dream bubble');
 
 wallClock = 3_600_050;
 intervals[0]();
-assert.equal(speech.textContent, `现在是 ${new Date(wallClock).getHours()} 点啦～`);
+// In a UTC test run this lands at 01:00, where the sleep nudge shares the
+// tick and wins the bubble; either line proves the hour was announced.
+assert.match(speech.textContent,
+  new RegExp(`^现在是 ${new Date(wallClock).getHours()} 点啦～$|^${new Date(wallClock).getHours()} 点|都这个点了`),
+  'the hourly chime announces the hour (stock or Karina line)');
 const chimed = speechCount;
 wallClock += 10_000;
 intervals[0]();
@@ -352,6 +370,23 @@ assert.equal(speechCount, chimed, 'a missed hour after suspension should not ann
 
 configChanged({ skin: 'bulu', petScale: 1, opacity: 1, autoMove: false,
   standReminderEnabled: false, standReminderMinutes: 5, hourlyChime: false });
+
+// Dropping a file on the pet hands it to Karina's inbox, and a message she
+// left there is announced on the next poll — once.
+fileDropReceived({ paths: ['C:\\Users\\yunny\\Desktop\\报告.pdf'], position: { x: 300, y: 350 } });
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(inboxDrops, [['C:\\Users\\yunny\\Desktop\\报告.pdf']],
+  'a dropped file should be copied to the Karina inbox');
+karinaMessages.push({ id: 'm1', text: 'aespa 出新视频啦' });
+wallClock += 21_000;
+intervals[0]();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(speech.textContent, 'aespa 出新视频啦', 'a Karina message should be announced');
+wallClock += 21_000;
+intervals[0]();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(speech.textContent, 'aespa 出新视频啦', 'and not announced twice');
+
 actionReceived('wave');
 frame(clock += 100);
 assert.equal(lastDraw[3], 192, 'Bulu actions should use the dedicated action cell size');

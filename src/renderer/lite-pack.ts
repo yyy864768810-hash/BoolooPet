@@ -15,7 +15,11 @@
 
 /** Which animation a pet state wants, before the pack's own fallback chain. */
 function litePackStateName(state: string): string {
-  return state === 'walk' ? 'walk' : state === 'sleep' ? 'sleep' : state === 'click' ? 'click' : 'idle';
+  // `held` (dragged / about to be launched) and `thrown` (airborne) are states a
+  // pack may answer with its own dangling pose; packs that do not declare them
+  // fall back in `litePackAnimationName` below.
+  return state === 'walk' ? 'walk' : state === 'sleep' ? 'sleep' : state === 'click' ? 'click'
+    : state === 'held' ? 'held' : state === 'thrown' ? 'thrown' : 'idle';
 }
 
 /** One animation of a pack, or null when the pack does not declare it. */
@@ -34,6 +38,9 @@ function litePackAnimation(pack: PetDefinition | null | undefined, name: string)
  */
 function litePackAnimationName(pack: PetDefinition | null | undefined, name: string): string | null {
   if (litePackAnimation(pack, name)) return name;
+  // A pack with no held/thrown pose keeps kicking its walk cycle while carried,
+  // which is what every pack did before those states existed.
+  if ((name === 'held' || name === 'thrown') && litePackAnimation(pack, 'walk')) return 'walk';
   if (litePackAnimation(pack, 'idle')) return 'idle';
   const declared = Object.keys(pack?.animations ?? {}).find(entry => !!litePackAnimation(pack, entry));
   return declared ?? null;

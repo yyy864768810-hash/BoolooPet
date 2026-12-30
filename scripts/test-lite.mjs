@@ -808,6 +808,23 @@ assert.equal(packs.litePackStateName('sleep'), 'sleep');
 assert.equal(packs.litePackStateName('click'), 'click');
 assert.equal(packs.litePackStateName('idle'), 'idle');
 assert.equal(packs.litePackStateName('anything'), 'idle');
+// Carried / airborne are pack states of their own; a pack that declares the
+// poses plays them, and one that does not keeps kicking its walk cycle.
+assert.equal(packs.litePackStateName('held'), 'held');
+assert.equal(packs.litePackStateName('thrown'), 'thrown');
+const heldPack = { sprite: pack.sprite, animations: {
+  ...pack.animations, held: { frames: [1], fps: 8, loop: true },
+} };
+assert.equal(packs.litePackAnimationName(heldPack, 'held'), 'held');
+assert.equal(packs.litePackAnimationName(heldPack, 'thrown'), 'walk',
+  'a pack without a thrown pose falls back to walking');
+assert.equal(packs.litePackAnimationName(pack, 'held'), 'walk',
+  'a pack without a held pose falls back to walking');
+assert.equal(
+  packs.litePackAnimationName({ sprite: pack.sprite, animations: { idle: pack.animations.idle } }, 'held'),
+  'idle',
+  'and to idling when it does not even walk',
+);
 assert.equal(packs.litePackAnimationName(pack, 'wave'), 'wave');
 assert.equal(packs.litePackAnimationName(pack, 'groom'), 'idle', 'a missing action falls back to idling');
 assert.equal(
@@ -838,12 +855,16 @@ assert.match(appSource, /litePackAnimationName\(definition/);
 assert.match(appSource, /litePackFrameRect\(definition/);
 assert.match(appSource, /pack\.sheet, frame\.x, frame\.y/);
 const apiSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-api.ts'), 'utf8');
-for (const command of ['pet_list', 'pet_import', 'pet_export', 'pet_remove']) {
+for (const command of ['pet_list', 'pet_import', 'pet_export', 'pet_remove',
+  'karina_inbox_drop', 'karina_messages_poll', 'open_muse_chat']) {
   assert.match(apiSource, new RegExp(command), `lite-api is missing the ${command} bridge`);
 }
 const libSource = readFileSync(join(process.cwd(), 'src-tauri', 'src', 'lib.rs'), 'utf8');
 assert.match(libSource, /mod petpack;/);
-for (const command of ['petpack::pet_list', 'petpack::pet_import', 'petpack::pet_export', 'petpack::pet_remove']) {
+assert.match(libSource, /mod karina;/);
+assert.match(libSource, /mod perch;/);
+for (const command of ['petpack::pet_list', 'petpack::pet_import', 'petpack::pet_export', 'petpack::pet_remove',
+  'karina::karina_inbox_drop', 'karina::karina_messages_poll', 'opener::open_muse_chat']) {
   assert.match(libSource, new RegExp(command), `${command} is not registered`);
 }
 const tauriConfigFile = JSON.parse(readFileSync(join(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8'));

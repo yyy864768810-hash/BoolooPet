@@ -114,6 +114,12 @@
   let heartsTimer: number | null = null;
   let nextReminderAt = 0;
   let nextHourAt = 0;
+  /** Wall clock of the last late-night sleep nudge (at most one per half hour). */
+  let lastSleepNudgeAt = 0;
+  /** When the Karina inbox is next checked for messages she left the pet. */
+  let nextKarinaPollAt = 0;
+  /** Message ids already announced this session, against an overlapping poll. */
+  const seenKarinaIds = new Set<string>();
   let nextDreamAt = 0;
   let dreamUntil = 0;
   let dreamIndex = 0;
@@ -359,6 +365,34 @@
     speechTimer = window.setTimeout(() => { speech.hidden = true; speechTimer = null; }, duration);
   }
 
+  // ---------- Karina's own lines ----------
+  // Occasionally the pet answers in character instead of with the stock line:
+  // Yunny's music (Jay Chou, G-DRAGON / BIGBANG, aespa) is the shared joke.
+  // Hardcoded Chinese on purpose — these are one person's lines, not UI text,
+  // so they stay out of the dictionaries.
+  const KARINA_LINES = [
+    '摸头可以，先说好今晚听 Jay 还是 GD？',
+    '呼噜噜……这手法，不愧是听《晴天》长大的手。',
+    '再摸下去，我要哼 BIGBANG 了哦。',
+    'aespa 新歌听了吗？没听不许摸。',
+    '嘿嘿，柳智敏同款摸头服务，限量供应。',
+    '你这手速，抢 aespa 专辑肯定行。',
+    'GD 都说好摸，你继续。',
+    '摸吧摸吧，反正我也跑不过你的鼠标。',
+  ];
+  const KARINA_HOUR_LINES = [
+    '{h} 点啦，Jay 的歌也该切下一首了。',
+    '{h} 点整，GD 说该休息一下眼睛了。',
+    '{h} 点啦，aespa 都下班了，你也歇会儿。',
+  ];
+
+  /** A Karina-flavoured line `chance` of the time, else null (keep the stock line). */
+  function karinaLine(chance: number, pool: string[] = KARINA_LINES): string | null {
+    // The lines are Chinese; an English UI keeps the stock dictionary lines.
+    if (liteCurrentLocale() !== 'zh' || Math.random() >= chance) return null;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
   // ---------- the reminder sign ----------
   // A reminder is announced with a card above the pet rather than a speech
   // bubble: it holds a whole sentence, and it stays up until the user
@@ -542,12 +576,12 @@
     markActiveDay();
     awardAffinity(stroked === 'head' ? 'petHead' : 'petBody');
     if (stroked === 'head') {
-      say(liteT('lite.pet.petting'), 2000);
+      say(karinaLine(0.3) ?? liteT('lite.pet.petting'), 2000);
     } else {
       // A groomed back reads as "that was good": the pet answers by grooming.
       playAction('groom');
       // After the action, because starting one clears whatever bubble was up.
-      say(liteT('lite.pet.purring'), 2200);
+      say(karinaLine(0.3) ?? liteT('lite.pet.purring'), 2200);
     }
     bumpAchievement('pets');
     settleAchievements();
@@ -643,7 +677,63 @@
     if (overdue > 60_000 || pressed || dragging || reminderRunning) return;
     activity();
     clickUntil = performance.now() + 650;
-    say(liteT('lite.pet.hourlyChime', { h: new Date(now).getHours() }), 3200);
+    const hour = new Date(now).getHours();
+    const karina = karinaLine(0.35, KARINA_HOUR_LINES)?.replace('{h}', String(hour));
+    say(karina ?? liteT('lite.pet.hourlyChime', { h: hour }), 3200);
+  }
+
+  /**
+   * Late-night sleep nudge: from 23:30 the pet yawns and suggests bed, at
+   * most once every half hour, and stops after 01:00 — someone still up then
+   * has heard it three times and does not need a metronome. Yunny falls
+   * asleep slowly, so the nudge is gentle and never stacks with a drag or a
+   * reminder.
+   */
+  function checkSleepNudge() {
+    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
+        tray || toy || eating) return;
+    const now = new Date();
+    const minutes = now.getHours() * 60 + now.getMinutes();
+    if (minutes < 23 * 60 + 30 && minutes >= 60) return;
+    if (Date.now() - lastSleepNudgeAt < 30 * 60_000) return;
+    lastSleepNudgeAt = Date.now();
+    activity();
+    clickUntil = performance.now() + 900;
+    playAction('yawn');
+    // After the action, because starting one clears whatever bubble was up.
+    say('都这个点了……我先打个哈欠，你也准备睡吧，晚安要说到做到哦。', 6000);
+  }
+
+  /**
+   * Messages Karina left in the inbox folder (new aespa / BIGBANG videos, class
+   * reminders, …). Polled about every 20 s; the Rust side consumes the file on
+   * read, so each message is announced once. Several at once queue up a bubble
+   * apart instead of overwriting each other.
+   */
+  async function pollKarinaMessages() {
+    const now = Date.now();
+    if (now < nextKarinaPollAt) return;
+    nextKarinaPollAt = now + 20_000;
+    let messages: KarinaMessage[] = [];
+    try {
+      messages = await window.api.karinaMessagesPoll?.() ?? [];
+    } catch (error) {
+      // An older backend without the command simply means no relay.
+      console.error('[lite-app] karina messages:', error);
+      return;
+    }
+    const fresh = (Array.isArray(messages) ? messages : [])
+      .filter(message => message?.text && !seenKarinaIds.has(String(message.id ?? message.text)));
+    fresh.forEach((message, index) => {
+      seenKarinaIds.add(String(message.id ?? message.text));
+      const announce = () => {
+        activity();
+        clickUntil = performance.now() + 900;
+        say(String(message.text), 6500);
+      };
+      if (index === 0) announce();
+      else window.setTimeout(announce, index * 7000);
+    });
   }
 
   // ---------- the user's own reminders ----------
@@ -1288,6 +1378,8 @@
       checkHourlyChime();
       checkReminders();
       checkHunger();
+      checkSleepNudge();
+      void pollKarinaMessages();
     }
     const now = performance.now();
     if (statsFlushAt && now >= statsFlushAt) {
@@ -1396,7 +1488,9 @@
       hungerAt = performance.now();
     }
     document.body.style.opacity = String(Math.max(0.5, Math.min(1, Number(next.opacity) || 1)));
-    if (!next.autoMove) stopWalking();
+    // Perching owns the window position (perch.rs follows the foreground
+    // window), so a walk in progress has to end when it is switched on.
+    if (!next.autoMove || next.perchOnWindow) stopWalking();
     if (localeChanged) void liteLoadDictionary().catch(error => console.error('[lite-app] i18n:', error));
     if (reminderChanged) {
       reminderRunId++;
@@ -1424,7 +1518,7 @@
    * The dream bubble is a sleeping thing, so the only state this cares about is
    * `sleep` — a thrown pet is very much awake.
    */
-  function updateDream(state: 'idle' | 'walk' | 'sleep' | 'click' | 'thrown', now: number) {
+  function updateDream(state: 'idle' | 'walk' | 'sleep' | 'click' | 'held' | 'thrown', now: number) {
     if (state !== 'sleep') {
       dream.hidden = true;
       nextDreamAt = 0;
@@ -1500,8 +1594,9 @@
     // The pet stands still for a meal, the tray and the whole play session; the
     // hunger clock and the wand keep running from `checkCare`.
     if (eating || tray || toy || now - landedAt < LAND_MS || clickUntil > now) return;
-    // A pet holding up a reminder stays where the user can read it.
-    if (!config.autoMove || walkUntil || now < nextWalk || signVisible() || currentState(now) === 'sleep') return;
+    // A pet holding up a reminder stays where the user can read it. A perching
+    // pet stays on its window edge — the perch thread owns the position.
+    if (!config.autoMove || config.perchOnWindow || walkUntil || now < nextWalk || signVisible() || currentState(now) === 'sleep') return;
     facing = Math.random() < 0.5 ? -1 : 1;
     walkUntil = now + 1600 + Math.random() * 1800;
     // The glide speed is derived from the gait, not tuned beside it: the stride
@@ -1616,9 +1711,11 @@
     syncPixelRatio();
     ctx.clearRect(0, 0, 300, 300);
     // Airborne outranks everything the pet wanted to do: a thrown pet is being
-    // flung, and the pose has to say so until it lands.
-    const state: 'idle' | 'walk' | 'sleep' | 'click' | 'thrown' =
-      flight ? 'thrown' : dragging || launchPending ? 'walk' : currentState(now);
+    // flung, and the pose has to say so until it lands. Being carried is its own
+    // state too: a pack may declare a `held` pose for it (Bulu already draws one
+    // from the airborne sheet), and packs without one fall back to the walk cycle.
+    const state: 'idle' | 'walk' | 'sleep' | 'click' | 'held' | 'thrown' =
+      flight ? 'thrown' : dragging || launchPending ? 'held' : currentState(now);
     const action = activeAction && now < activeAction.started + activeAction.duration ? activeAction : null;
     const sizeScale = gaitSize(config?.petScale);
     // Bulu's shoulders rise inside the walk drawing. Only imported art
@@ -1678,7 +1775,10 @@
       // declare of that name wins over it. A pack without `wave` therefore still
       // walks and sleeps normally instead of freezing on a missing clip.
       const definition = pack.entry.manifest;
-      const wanted = action ? action.kind : litePackStateName(state);
+      // Carried / airborne outranks a care action the pack may also declare:
+      // a wave that started a frame before the grab must not hide the held pose.
+      const wanted = state === 'held' || state === 'thrown' ? litePackStateName(state)
+        : action ? action.kind : litePackStateName(state);
       const name = litePackAnimationName(definition, wanted) ?? '';
       if (name !== packAnimation) { packAnimation = name; packAnimationStartedAt = now; }
       const animation = name ? litePackAnimation(definition, name) : null;
@@ -1896,6 +1996,24 @@
     say(liteFileReaction(paths));
     bumpAchievement('fileDrops');
     settleAchievements();
+    // The drop is also a hand-off: Rust copies the files into Karina's inbox
+    // folder on the desktop, and the bubble confirms once they are in. The
+    // reaction line gets a moment first so both can be read.
+    void (async () => {
+      try {
+        const result = await window.api.karinaInboxDrop?.(paths);
+        if (!result) return;
+        window.setTimeout(() => {
+          if (result.copied > 0) {
+            say(`收到啦，${result.copied} 个文件已经转交给 Karina 📩`, 4200);
+          } else {
+            say('这个我收不了……文件夹或者太大的文件不行哦。', 4200);
+          }
+        }, 1400);
+      } catch (error) {
+        console.error('[lite-app] karina inbox:', error);
+      }
+    })();
   });
   window.api.onPetAction(playAction);
   // The right-click menu and the settings panel both reach the pet through this
@@ -2000,6 +2118,11 @@
     // asleep, happy about it or not.
     bumpDaily('clicks');
     clicksTotal = (clicksTotal < 0 ? 0 : clicksTotal) + 1;
+    // Every fiftieth pat gets counted out loud, after the tap's own answer.
+    if (clicksTotal % 50 === 0) {
+      const total = clicksTotal;
+      window.setTimeout(() => say(`这是你摸我的第 ${total} 次啦，记账本上都写着呢。`, 4200), 2000);
+    }
     greetIfFirstToday();
     markActiveDay();
     awardAffinity('tap');
@@ -2020,8 +2143,10 @@
     playAction('wave');
     awardAffinity('doubleTap');
     bumpAchievement('doubleTaps');
+    // A double tap is also the door to the real Karina: open the Muse chat.
+    window.api.openMuseChat?.();
     // After the action: starting one clears whatever bubble was on screen.
-    say(liteT('lite.pet.doubleTap'), 2400);
+    say(karinaLine(0.4) ?? liteT('lite.pet.doubleTap'), 2400);
     settleAchievements();
   }
   window.addEventListener('mouseup', (event) => {
