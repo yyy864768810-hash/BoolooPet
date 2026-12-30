@@ -867,7 +867,6 @@ struct FgInfo {
     hwnd: isize,
     rect: (i32, i32, i32, i32),
     work: (i32, i32, i32, i32),
-    screen: (i32, i32, i32, i32),
     fullscreen: bool,
 }
 
@@ -930,7 +929,6 @@ fn fg_info() -> Option<FgInfo> {
         hwnd: foreground as isize,
         rect,
         work,
-        screen,
         fullscreen,
     })
 }
@@ -1328,7 +1326,7 @@ fn descend_step(app: &AppHandle, state: &mut PerchState) {
     let speed = if descend.hop { 340.0 } else { 150.0 } * s;
     let step = (speed * 0.05).round() as i32;
     let sway = if descend.hop {
-        0
+        0.0
     } else {
         (descend.started.elapsed().as_secs_f64() * 2.4).sin() * 14.0 * s
     } as i32;
