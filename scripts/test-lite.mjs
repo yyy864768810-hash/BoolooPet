@@ -322,8 +322,10 @@ assert.match(windowRs, /pub fn window_flight_bounds\([\s\S]{0,300}?flight_limits
 assert.doesNotMatch(windowRs, /snapIfEnabled|window_move_and_snap/,
   'the throw path must not acquire a snapping variant later');
 const liteApp = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-app.ts'), 'utf8');
-assert.match(liteApp, /dragEnd\(motionBox\(\), !velocity\)/,
-  'a flick has to release without letting the drop dock the pet');
+assert.match(liteApp, /dragEnd\(motionBox\(\), false\)/,
+  'a release must not dock the pet; Rust decides snap vs umbrella descent');
+assert.match(liteApp, /karinaDrop/, 'a drag release hands the drop decision to Rust');
+assert.doesNotMatch(liteApp, /launchThrow\(velocity\)/, 'throwing is gone');
 assert.doesNotMatch(liteApp, /moveWindowAndSnap/, 'the landing move must stay a plain move');
 
 for (const page of ['index.html', 'settings.html', 'mask.html']) {
@@ -1214,7 +1216,7 @@ assert.equal(thrown.throwTilt(900) + thrown.throwTilt(-900), 0, 'and it is symme
 assert.ok(Math.abs(thrown.throwTilt(99_999)) <= 0.34);
 assert.equal(thrown.throwTilt(Number.NaN), 0);
 
-assert.match(appSource, /throwRelease\(dragSamples\)/, 'one call makes the placement/throw call');
+assert.match(appSource, /karinaDrop/, 'the drop decision is handed to Rust; throwing is gone');
 // The mouse-up position is part of the gesture: without it a pointer that stopped
 // before letting go would still look like it was moving.
 const mouseupAt = appSource.indexOf("window.addEventListener('mouseup'");

@@ -156,6 +156,16 @@
   let perchSleepy = false;
   /** Sitting on the taskbar for a bit (perch.rs sent her there). */
   let taskbarSit = false;
+  /** Ground-plane activity announced by perch.rs ('walk'|'idle'|'sit'|'sleep'|'stretch'), or null. */
+  let groundAct: string | null = null;
+  /** Umbrella-floating (or hopping) down to a ground plane. */
+  let descending = false;
+  /** Edge whose snap preview is armed during a drag dwell. */
+  let previewEdge: LitePerchEdge | null = null;
+  /** Landing-shadow distance while dragging: 0..1, -1 hidden. */
+  let shadowFraction = -1;
+  /** Landing squash runs until this instant. */
+  let landSquashUntil = 0;
   /** Patted too much: hiding behind the frame, ears only, until then. */
   let shyUntil = 0;
   const tapTimes: number[] = [];
@@ -831,6 +841,9 @@
   async function pollKarinaMessages() {
     const now = Date.now();
     if (now < nextKarinaPollAt) return;
+    // Dragging / descending outranks bubbles; the file is consumed on read,
+    // so simply do not read it yet.
+    if (dragging || descending) { nextKarinaPollAt = now + 3000; return; }
     nextKarinaPollAt = now + 20_000;
     let messages: KarinaMessage[] = [];
     try {
@@ -913,7 +926,7 @@
       // An older backend without the command: a passing cloud still works.
       console.error('[lite-app] karina weather:', error);
     }
-    if (weather || pressed || dragging || reminderRunning || flight) return;
+    if (weather || pressed || dragging || descending || reminderRunning || flight) return;
     const now = performance.now();
     weather = {
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
@@ -2120,8 +2133,10 @@
       const shy = now < shyUntil && !action && state !== 'held' && state !== 'thrown'
         && !!litePackAnimation(definition, 'perch-bottom');
       const perchName = shy ? 'perch-bottom'
+        : previewEdge && dragging
+        ? litePackPerchAnimation(definition, previewEdge)
         : perchEdge && !action && !eating && !tray && !toy && !reminderRunning
-        && state !== 'held' && state !== 'thrown' && !perchMoving
+        && state !== 'held' && state !== 'thrown' && !perchMoving && !descending && !groundAct
         ? litePackPerchAnimation(definition, perchEdge) : null;
       perchSleepy = !!perchName && lateNightSleepiness() > 0.3;
       // Carried / airborne outranks a care action the pack may also declare:
@@ -2131,7 +2146,12 @@
       // standing under her little cloud; it ends and the perch pose returns.
       const weatherPose = !action && !eating && !tray && !toy && !reminderRunning
         ? weatherPoseName(now) : null;
-      const wanted = state === 'held' || state === 'thrown' ? litePackStateName(state)
+      const wanted = previewEdge && dragging && perchName ? perchName
+        : descending ? (litePackAnimation(definition, 'landing') ? 'landing' : 'outfit-umbrella-idle')
+        : state === 'held' || state === 'thrown' ? litePackStateName(state)
+        : groundAct === 'walk' ? 'walk'
+        : groundAct === 'sit' || groundAct === 'sleep' ? 'sleep'
+        : groundAct === 'stretch' ? 'click'
         : perchMoving ? 'walk'
         : fileHover && !action && !eating ? 'click'
         : weatherPose && litePackAnimation(definition, weatherPose) ? weatherPose
@@ -2145,6 +2165,19 @@
         outfitWanted && litePackAnimation(definition, outfitWanted) ? outfitWanted : wanted) ?? '';
       if (name !== packAnimation) { packAnimation = name; packAnimationStartedAt = now; }
       const animation = name ? litePackAnimation(definition, name) : null;
+      // Contact shadow on a ground plane, and the landing-spot shadow while
+      // dragging over blank space (drawn at the window's foot; the real
+      // ground may be far below the 300px window).
+      if (groundAct || descending || (dragging && shadowFraction >= 0)) {
+        const near = groundAct ? 1 : descending ? 0.55 : 1 - shadowFraction;
+        ctx.save();
+        ctx.globalAlpha = 0.10 + 0.16 * near;
+        ctx.fillStyle = '#1c2b3a';
+        ctx.beginPath();
+        ctx.ellipse(150, 294, 34 + 26 * near, 6 + 4 * near, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
       if (animation) {
         // A walk is measured from the start of the walk (the gait's clock), every
         // other animation from the moment it was selected.
@@ -2216,10 +2249,10 @@
           ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
           visibleRect = { x: mirrored ? 300 - (x + width) : x, y, w: width, h: height };
           poseWake = now + 50;
-        } else if (taskbarSit && wanted === 'sleep') {
+        } else if ((taskbarSit || groundAct === 'sit') && wanted === 'sleep') {
           // Sitting on the taskbar's top edge (anchor point again), legs
           // swinging: a gentle sway around the seat.
-          y = 210 - height * 735 / 768;
+          y = groundAct === 'sit' ? 293 - height : 210 - height * 735 / 768;
           ctx.translate(150, 210);
           ctx.rotate(0.022 * Math.sin(now / 640));
           ctx.translate(-150, -210);
@@ -2230,6 +2263,13 @@
           visibleRect = { x, y, w: width, h: height };
           poseWake = now + 50;
         } else {
+          if (now < landSquashUntil) {
+            // Touchdown: feet planted, body squashes, then recovers.
+            const squash = Math.sin(Math.PI * Math.min(1, (landSquashUntil - now) / 420));
+            ctx.translate(150, 293);
+            ctx.scale(1 + 0.07 * squash, 1 - 0.09 * squash);
+            ctx.translate(-150, -293);
+          }
           // Startled by thunder she trembles; in wind she sways on her feet.
           if (weatherPoseName(now) === 'scared' && wanted === 'scared') {
             ctx.translate(Math.sin(now / 26) * 1.7, Math.abs(Math.sin(now / 34)) * 1.2);
@@ -2289,7 +2329,7 @@
     if (walkUntil > now || clickUntil > now) return true;
     if (activeAction && now < activeAction.started + activeAction.duration) return true;
     if (tray || eating || toy) return true;
-    if (perchEdge || perchMoving || fileHover || taskbarSit || now < knockUntil || now < shyUntil) return true;
+    if (perchEdge || perchMoving || fileHover || taskbarSit || groundAct || descending || previewEdge || now < landSquashUntil || now < knockUntil || now < shyUntil) return true;
     if (weather) return true;
     return false;
   }
@@ -2465,18 +2505,61 @@
       }
     })();
   });
-  window.api.onPetAction(playAction);
+  window.api.onPetAction((name) => {
+    if (name === 'sleep-now') {
+      activity();
+      sleepUntil = performance.now() + 10 * 60_000;
+      say('好，我睡一会儿……', 3000);
+      scheduleFrame();
+      return;
+    }
+    playAction(name);
+  });
   window.api.onPerchEdge?.((edge) => {
     if (edge.startsWith('moving:')) {
       perchMoving = edge.endsWith('left') ? -1 : 1;
       facing = perchMoving;
       taskbarSit = false;
+    } else if (edge.startsWith('preview:')) {
+      const name = edge.slice('preview:'.length);
+      previewEdge = name === 'top' || name === 'bottom' || name === 'left' || name === 'right'
+        ? name : null;
+    } else if (edge === 'descend' || edge === 'hop') {
+      descending = true;
+      groundAct = null;
+      perchEdge = null;
+      previewEdge = null;
+      shadowFraction = -1;
+    } else if (edge === 'landed') {
+      descending = false;
+      groundAct = 'idle';
+      landSquashUntil = performance.now() + 420;
+      if (Math.random() < 0.3) {
+        const lines = ['落地成功！', '飘下来啦，站稳了。', '伞收好，我到啦。'];
+        window.setTimeout(() => say(lines[Math.floor(Math.random() * lines.length)], 2600), 350);
+      }
+    } else if (edge.startsWith('ground:')) {
+      const [, act, dir] = edge.split(':');
+      groundAct = act || 'idle';
+      descending = false;
+      perchEdge = null;
+      taskbarSit = false;
+      perchMoving = 0;
+      if (dir === 'left' || dir === 'right') facing = dir === 'left' ? -1 : 1;
+      if (act === 'stretch') playAction('stretch');
     } else {
       perchMoving = 0;
+      descending = false;
+      groundAct = null;
+      previewEdge = null;
       taskbarSit = edge === 'taskbar';
       perchEdge = edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right'
         ? edge : null;
     }
+    scheduleFrame();
+  });
+  window.api.onKarinaShadow?.((fraction) => {
+    shadowFraction = fraction;
     scheduleFrame();
   });
   window.api.onFileDragHover?.((hovering, position) => {
@@ -2580,6 +2663,9 @@
     gestureId++;
     launchPending = false;
     flight = null;
+    groundAct = null;
+    descending = false;
+    previewEdge = null;
     landedAt = -Infinity;
     clickUntil = 0;
     dragSamples.length = 0;
@@ -2613,14 +2699,14 @@
     // made here, before the drag is handed back, because the answer also decides
     // whether the drop may dock the pet to a screen edge — a flick starts its flight
     // from exactly where the cursor is, so the magnet stays out of that gesture.
-    const velocity = wasDragging ? throwRelease(dragSamples) : null;
-    window.api.dragEnd(motionBox(), !velocity);
+    window.api.dragEnd(motionBox(), false);
     pressed = false; dragging = false; canvas.style.cursor = 'grab';
-    // A drag that ended fast enough becomes a throw; anything slower is a
-    // placement, and the pet simply stays where it was dropped.
+    // No throwing any more: Rust decides snap-perch (edge dwell) vs umbrella
+    // float-down to the ground below vs staying put.
     if (wasDragging) {
-      if (!velocity) landedAt = performance.now() - 160;
-      void launchThrow(velocity);
+      shadowFraction = -1;
+      window.api.karinaDrop?.();
+      scheduleFrame();
       return;
     }
     if (longPressFired) return;

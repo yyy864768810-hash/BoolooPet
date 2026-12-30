@@ -29,6 +29,10 @@
   const autoMove = $<HTMLInputElement>('auto-move');
   const perchOnWindow = $<HTMLInputElement>('perch-on-window');
   const snapToEdge = $<HTMLInputElement>('snap-to-edge');
+  const groundStroll = $<HTMLInputElement>('ground-stroll');
+  const umbrellaLanding = $<HTMLInputElement>('umbrella-landing');
+  const snapDwell = $<HTMLInputElement>('snap-dwell');
+  const snapDwellValue = $<HTMLOutputElement>('snap-dwell-value');
   const customOutline = $<HTMLInputElement>('custom-outline');
   const fileDropReactions = $<HTMLInputElement>('file-drop-reactions');
   const standReminder = $<HTMLInputElement>('stand-reminder');
@@ -997,6 +1001,10 @@
     autoMove.checked = !!cfg.autoMove;
     perchOnWindow.checked = cfg.perchOnWindow === true;
     snapToEdge.checked = cfg.snapToEdge === true;
+    groundStroll.checked = cfg.groundStroll !== false;
+    umbrellaLanding.checked = cfg.umbrellaLanding !== false;
+    snapDwell.value = String((Number(cfg.snapDwellMs) || 1000) / 1000);
+    snapDwellValue.textContent = snapDwell.value;
     customOutline.checked = cfg.customOutline === true;
     fileDropReactions.checked = cfg.fileDropReactions !== false;
     const minutes = reminderMinutes(cfg);
@@ -1152,6 +1160,12 @@
   autoMove.addEventListener('change', () => void window.api.setConfig({ autoMove: autoMove.checked }));
   perchOnWindow.addEventListener('change', () => void window.api.setConfig({ perchOnWindow: perchOnWindow.checked }));
   snapToEdge.addEventListener('change', () => void window.api.setConfig({ snapToEdge: snapToEdge.checked }));
+  groundStroll.addEventListener('change', () => void window.api.setConfig({ groundStroll: groundStroll.checked }));
+  umbrellaLanding.addEventListener('change', () => void window.api.setConfig({ umbrellaLanding: umbrellaLanding.checked }));
+  snapDwell.addEventListener('input', () => {
+    snapDwellValue.textContent = snapDwell.value;
+    void window.api.setConfig({ snapDwellMs: Math.round(Number(snapDwell.value) * 1000) });
+  });
   customOutline.addEventListener('change', () => void window.api.setConfig({ customOutline: customOutline.checked }));
   fileDropReactions.addEventListener('change', () => void window.api.setConfig({ fileDropReactions: fileDropReactions.checked }));
   standReminder.addEventListener('change', saveStandReminder);

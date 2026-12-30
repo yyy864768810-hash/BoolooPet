@@ -48,6 +48,33 @@ pub fn karina_peek() {
     PEEK_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// The renderer ended a drag: the thread decides snap-perch vs umbrella
+/// descent vs stay (see `handle_drop`). No more throwing.
+static DROP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Right-click "come here": crawl to the cursor, then drop to its ground.
+static COME_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Right-click "hide for a while": unix seconds until which she stays hidden.
+static HIDE_UNTIL_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[tauri::command]
+pub fn karina_drop() {
+    DROP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn karina_come_here() {
+    COME_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn karina_hide_temp() {
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 + 300)
+        .unwrap_or(0);
+    HIDE_UNTIL_SECS.store(until, Ordering::SeqCst);
+}
+
 /// The foreground window the pet last perched on: handle + frame rectangle.
 type PerchKey = (isize, i32, i32, i32, i32);
 
@@ -73,6 +100,75 @@ impl Edge {
     }
 }
 
+/// What owns the pet's position right now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Draped over a window edge (the original behaviour).
+    Perch,
+    /// Standing/walking on a ground plane (window top or taskbar top).
+    Ground,
+    /// Umbrella-floating (or hopping) down to a ground plane.
+    Descend,
+    /// The user placed her; nobody moves her until a window change/drop.
+    Manual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroundKind {
+    /// Top edge of this window handle.
+    Window(isize),
+    /// Top of the taskbar (work-area bottom).
+    Taskbar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroundAct {
+    Walk,
+    Idle,
+    Sit,
+    Sleep,
+    Stretch,
+}
+
+impl GroundAct {
+    fn name(self) -> &'static str {
+        match self {
+            GroundAct::Walk => "walk",
+            GroundAct::Idle => "idle",
+            GroundAct::Sit => "sit",
+            GroundAct::Sleep => "sleep",
+            GroundAct::Stretch => "stretch",
+        }
+    }
+}
+
+struct Ground {
+    kind: GroundKind,
+    /// Ground line y (physical px); her feet stand on it.
+    y: i32,
+    /// Anchor-x range she may walk in (buttons / Start / tray excluded).
+    min_x: i32,
+    max_x: i32,
+    dir: i32,
+    act: GroundAct,
+    until: Instant,
+    /// Last seen rect of the ground window, to follow it when it moves.
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
+struct Descend {
+    kind: GroundKind,
+    target_y: i32,
+    min_x: i32,
+    max_x: i32,
+    /// Anchor x she is descending at (sway is added around it).
+    x: i32,
+    started: Instant,
+    /// Short drop: a hop, no umbrella pose.
+    hop: bool,
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
 struct PerchState {
     last: Option<PerchKey>,
     edge: Option<Edge>,
@@ -85,6 +181,17 @@ struct PerchState {
     pre_peek: Option<(i32, i32)>,
     /// Hidden because the foreground window is fullscreen.
     hidden_fullscreen: bool,
+    mode: Mode,
+    ground: Option<Ground>,
+    descend: Option<Descend>,
+    /// Drag dwell near an edge: candidate edge + since when + preview armed.
+    dwell_edge: Option<Edge>,
+    dwell_since: Option<Instant>,
+    preview_armed: bool,
+    /// Last shadow fraction emitted during a drag (throttle).
+    last_shadow: f64,
+    /// Hidden by the right-click menu until this instant.
+    hidden_menu: bool,
     /// Last eligible foreground frame + work area, for snap-after-drop
     /// checks while our own window is foreground.
     last_rect: Option<(i32, i32, i32, i32)>,
@@ -107,6 +214,14 @@ impl PerchState {
             peek_until: None,
             pre_peek: None,
             hidden_fullscreen: false,
+            mode: Mode::Perch,
+            ground: None,
+            descend: None,
+            dwell_edge: None,
+            dwell_since: None,
+            preview_armed: false,
+            last_shadow: -1.0,
+            hidden_menu: false,
             last_rect: None,
             last_work: None,
             rng: seed | 1,
@@ -147,7 +262,17 @@ pub fn spawn_perch(app: &AppHandle) {
     std::thread::spawn(move || {
         let mut state = PerchState::new();
         loop {
-            std::thread::sleep(Duration::from_millis(500));
+            // Ground walking / descending / drag dwell need a finer clock
+            // than the half-second perch poll.
+            let fast = state.mode == Mode::Ground
+                || state.mode == Mode::Descend
+                || DROP_REQUESTED.load(Ordering::SeqCst)
+                || COME_REQUESTED.load(Ordering::SeqCst)
+                || handle
+                    .try_state::<DragState>()
+                    .map(|drag| drag.0.lock().unwrap().is_some())
+                    .unwrap_or(false);
+            std::thread::sleep(Duration::from_millis(if fast { 50 } else { 400 }));
             tick(&handle, &mut state);
         }
     });
@@ -172,17 +297,62 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         state.edge = None;
         state.placed = None;
         state.next_switch = None;
+        if state.mode == Mode::Perch {
+            state.mode = Mode::Manual;
+        }
+    }
+    // Right-click "hide for a while" (5 minutes, or until it expires).
+    let hide_until = HIDE_UNTIL_SECS.load(Ordering::SeqCst);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if hide_until > now_secs {
+        if !state.hidden_menu {
+            if let Some(pet) = app.get_webview_window("pet") {
+                let _ = pet.hide();
+            }
+            state.hidden_menu = true;
+        }
+        return;
+    }
+    if state.hidden_menu {
+        state.hidden_menu = false;
+        if let Some(pet) = app.get_webview_window("pet") {
+            let _ = pet.show();
+        }
+        state.last = None;
     }
     // A hand on the pet outranks the perch: never move the window mid-drag.
+    // While dragging we only watch for an edge dwell (snap preview) and
+    // report how far the landing ground is below her (shadow preview).
     let dragging = app
         .try_state::<DragState>()
         .map(|state| state.0.lock().unwrap().is_some())
         .unwrap_or(false);
     if dragging {
+        state.mode = Mode::Manual;
+        state.ground = None;
+        state.descend = None;
+        #[cfg(target_os = "windows")]
+        drag_watch(app, state);
         return;
     }
     #[cfg(target_os = "windows")]
-    perch_windows(app, state, enabled);
+    {
+        if PEEK_REQUESTED.load(Ordering::SeqCst)
+            && (state.mode == Mode::Ground || state.mode == Mode::Descend)
+        {
+            state.mode = Mode::Perch;
+            state.ground = None;
+            state.descend = None;
+            state.last = None;
+        }
+        if active_tick(app, state) {
+            return;
+        }
+        perch_windows(app, state, enabled);
+    }
     #[cfg(not(target_os = "windows"))]
     let _ = (state, enabled);
 }
@@ -235,6 +405,19 @@ mod win32 {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    pub struct LastInputInfo {
+        pub cb_size: u32,
+        pub time: u32,
+    }
+
+    #[repr(C)]
     pub struct MonitorInfo {
         pub cb_size: u32,
         pub monitor: Rect,
@@ -251,6 +434,10 @@ mod win32 {
         pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
         pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         pub fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut c_void;
+        pub fn IsWindow(hwnd: Hwnd) -> i32;
+        pub fn GetCursorPos(point: *mut Point) -> i32;
+        pub fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        pub fn GetTickCount() -> u32;
         pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
     }
 
@@ -298,12 +485,6 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
     // Our own windows (the pet, settings, the menu) are never a perch; while
     // one of them is foreground the pet simply stays where it is.
     if process_id == std::process::id() {
-        // She may have just been dropped near the last window's edge.
-        if enabled {
-            if let (Some(rect), Some(work)) = (state.last_rect, state.last_work) {
-                snap_to_nearby_edge(app, state, rect, work);
-            }
-        }
         return;
     }
     if unsafe { IsIconic(foreground) } != 0 || unsafe { IsWindowVisible(foreground) } == 0 {
@@ -433,13 +614,6 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
         return;
     }
     if enabled && !peek && !window_changed && !timer_due {
-        // Dropped near an edge of this window? Snap onto it and drape.
-        snap_to_nearby_edge(
-            app,
-            state,
-            (rect.left, rect.top, rect.right, rect.bottom),
-            (work.left, work.top, work.right, work.bottom),
-        );
         return;
     }
 
@@ -492,6 +666,34 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
     let mut eligible = vec![Edge::Bottom, Edge::Left, Edge::Right];
     if rect.top - work.top >= headroom {
         eligible.push(Edge::Top);
+    }
+
+    // Sometimes the ground plane wins over an edge: stand on the window top
+    // (or the taskbar) and stroll there. Never for a peek.
+    if !peek
+        && cfg_bool(app, "groundStroll", true)
+        && pack_has_perch_poses(app)
+        && state.next_rand() % 5 < 2
+    {
+        let rect_t = (rect.left, rect.top, rect.right, rect.bottom);
+        let work_t = (work.left, work.top, work.right, work.bottom);
+        let kind = if window_is_ground(rect_t, work_t, s) && state.next_rand() % 4 != 0 {
+            GroundKind::Window(foreground as isize)
+        } else {
+            GroundKind::Taskbar
+        };
+        // Timed wander only while she is still where she was left.
+        let still_there = !timer_due
+            || match (state.placed, pet.outer_position()) {
+                (Some(placed), Ok(pos)) => {
+                    (pos.x - placed.0).abs() <= 4 && (pos.y - placed.1).abs() <= 4
+                }
+                _ => false,
+            };
+        if still_there && enter_ground(app, state, kind, rect_t, work_t, s) {
+            state.last = Some(key);
+            return;
+        }
     }
 
     let edge = if peek {
@@ -547,6 +749,7 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
         }
         state.last = Some(key);
         state.edge = Some(edge);
+        state.mode = Mode::Perch;
         state.placed = Some((x, y));
         if enabled {
             if edge == Edge::Taskbar {
@@ -634,69 +837,718 @@ fn edge_position(
     )
 }
 
-/// Dropped near a window edge: snap onto the nearest one and drape.
-/// Only for packs with perch poses, and only when she is not already
-/// sitting where the perch left her.
+// ============================================================================
+// Ground planes, umbrella descent, drag dwell — the 0.7.3 behaviour.
+//
+// The window's top edge and the taskbar's top are ground she can stand and
+// walk on. Dragging her near a screen/window edge and dwelling there arms a
+// snap preview; releasing perches her into that edge. Releasing over blank
+// space floats her down with her umbrella to the nearest ground below
+// (window top when she is above a usable window, else the taskbar top).
+// Throwing is gone.
+// ============================================================================
+
 #[cfg(target_os = "windows")]
-fn snap_to_nearby_edge(
-    app: &AppHandle,
-    state: &mut PerchState,
+fn cfg_bool(app: &AppHandle, key: &str, default: bool) -> bool {
+    app.try_state::<ConfigState>()
+        .and_then(|state| state.get(key).as_bool())
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "windows")]
+fn cfg_f64(app: &AppHandle, key: &str, default: f64) -> f64 {
+    app.try_state::<ConfigState>()
+        .and_then(|state| state.get(key).as_f64())
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "windows")]
+struct FgInfo {
+    hwnd: isize,
     rect: (i32, i32, i32, i32),
     work: (i32, i32, i32, i32),
-) {
+    screen: (i32, i32, i32, i32),
+    fullscreen: bool,
+}
+
+/// Foreground window frame + work area, or None for our own windows, shell
+/// windows, minimized/invisible or tiny windows.
+#[cfg(target_os = "windows")]
+fn fg_info() -> Option<FgInfo> {
+    use win32::*;
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return None;
+    }
+    let mut process_id: u32 = 0;
+    unsafe { GetWindowThreadProcessId(foreground, &mut process_id) };
+    if process_id == std::process::id() {
+        return None;
+    }
+    if unsafe { IsIconic(foreground) } != 0 || unsafe { IsWindowVisible(foreground) } == 0 {
+        return None;
+    }
+    let mut class_buffer = [0u16; 128];
+    let class_len = unsafe {
+        GetClassNameW(
+            foreground,
+            class_buffer.as_mut_ptr(),
+            class_buffer.len() as i32,
+        )
+    };
+    if class_len > 0 {
+        let class = String::from_utf16_lossy(&class_buffer[..class_len as usize]);
+        if SHELL_CLASSES.contains(&class.as_str()) {
+            return None;
+        }
+    }
+    let rect = window_rect_of(foreground as isize)?;
+    if rect.2 - rect.0 < 320 || rect.3 - rect.1 < 200 {
+        return None;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        monitor: Rect::default(),
+        work: Rect::default(),
+        flags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let screen = (info.monitor.left, info.monitor.top, info.monitor.right, info.monitor.bottom);
+    let work = (info.work.left, info.work.top, info.work.right, info.work.bottom);
+    let fullscreen = rect.0 <= screen.0 + 2
+        && rect.1 <= screen.1 + 2
+        && rect.2 >= screen.2 - 2
+        && rect.3 >= screen.3 - 2;
+    Some(FgInfo {
+        hwnd: foreground as isize,
+        rect,
+        work,
+        screen,
+        fullscreen,
+    })
+}
+
+/// DWM frame bounds of any window handle; None if it is gone/hidden.
+#[cfg(target_os = "windows")]
+fn window_rect_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use win32::*;
+    let handle = hwnd as Hwnd;
+    if handle.is_null() || unsafe { IsWindow(handle) } == 0 {
+        return None;
+    }
+    if unsafe { IsIconic(handle) } != 0 || unsafe { IsWindowVisible(handle) } == 0 {
+        return None;
+    }
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    let mut rect = Rect::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            handle,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut Rect as *mut std::ffi::c_void,
+            std::mem::size_of::<Rect>() as u32,
+        )
+    } == 0;
+    if !dwm_ok && unsafe { GetWindowRect(handle, &mut rect) } == 0 {
+        return None;
+    }
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// Seconds since the last keyboard/mouse input (rate only, never content).
+#[cfg(target_os = "windows")]
+fn user_idle_secs() -> u32 {
+    use win32::*;
+    let mut info = LastInputInfo {
+        cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+        time: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return 0;
+    }
+    unsafe { GetTickCount().wrapping_sub(info.time) / 1000 }
+}
+
+/// Anchor-x range for walking on a window's top edge: clear of the
+/// minimize/maximize/close buttons at the right end.
+#[cfg(target_os = "windows")]
+fn window_ground_range(rect: (i32, i32, i32, i32), s: f64) -> (i32, i32) {
+    (
+        rect.0 + (70.0 * s).round() as i32,
+        rect.2 - (150.0 * s).round() as i32,
+    )
+}
+
+/// Anchor-x range for the taskbar top: clear of Start/search/widgets on the
+/// left and the tray/clock on the right (approximate, Win11 layout).
+#[cfg(target_os = "windows")]
+fn taskbar_ground_range(work: (i32, i32, i32, i32), s: f64) -> (i32, i32) {
+    (
+        work.0 + (230.0 * s).round() as i32,
+        work.2 - (270.0 * s).round() as i32,
+    )
+}
+
+/// Is this window's top edge usable ground? Wide enough, and not maximized
+/// (a maximized top edge is the screen's top — nowhere to stand).
+#[cfg(target_os = "windows")]
+fn window_is_ground(rect: (i32, i32, i32, i32), work: (i32, i32, i32, i32), s: f64) -> bool {
+    rect.2 - rect.0 >= (420.0 * s).round() as i32 && rect.1 > work.1 + (90.0 * s).round() as i32
+}
+
+#[cfg(target_os = "windows")]
+fn pet_scale_of(app: &AppHandle) -> f64 {
+    cfg_f64(app, "petScale", 1.0).clamp(0.65, 1.6)
+}
+
+/// While dragging: watch for an edge dwell (snap preview) and report the
+/// landing-shadow distance. Never moves the window.
+#[cfg(target_os = "windows")]
+fn drag_watch(app: &AppHandle, state: &mut PerchState) {
     let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
     let (Ok(size), Ok(pos)) = (pet.outer_size(), pet.outer_position()) else {
         return;
     };
-    if let Some(placed) = state.placed {
-        if (pos.x - placed.0).abs() <= 4 && (pos.y - placed.1).abs() <= 4 {
-            return;
-        }
-    }
     let s = size.width as f64 / 300.0;
     let anchor_x = pos.x + (150.0 * s).round() as i32;
     let anchor_y = pos.y + (210.0 * s).round() as i32;
-    let (left, top, right, bottom) = rect;
-    let threshold = (52.0 * s).round() as i32;
-    let pet_scale = app
-        .try_state::<ConfigState>()
-        .and_then(|config| config.get("petScale").as_f64())
-        .unwrap_or(1.0)
-        .clamp(0.65, 1.6);
-    let headroom = (148.0 * pet_scale * 1.1 * 0.56 * s).round() as i32;
+    let feet_y = pos.y + (293.0 * s).round() as i32;
+    // Refresh the last eligible window while we can (foreground is usually
+    // still the app she was grabbed from).
+    if let Some(fg) = fg_info() {
+        if !fg.fullscreen {
+            state.last_rect = Some(fg.rect);
+            state.last_work = Some(fg.work);
+            state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
+        }
+    }
+    let (Some(rect), Some(work)) = (state.last_rect, state.last_work) else {
+        return;
+    };
+    // Nearest edge within reach, window edges and work-area (screen) edges.
+    let threshold = (56.0 * s).round() as i32;
+    let headroom = (148.0 * pet_scale_of(app) * 1.1 * 0.56 * s).round() as i32;
     let mut best: Option<(Edge, i32)> = None;
     let mut consider = |edge: Edge, distance: i32, along_ok: bool| {
         if along_ok && distance <= threshold
-            && best.map(|(_, best_distance)| distance < best_distance).unwrap_or(true)
+            && best.map(|(_, d)| distance < d).unwrap_or(true)
         {
             best = Some((edge, distance));
         }
     };
-    if top - work.1 >= headroom {
-        consider(Edge::Top, (anchor_y - top).abs(), anchor_x >= left && anchor_x <= right);
+    if rect.1 - work.1 >= headroom {
+        consider(Edge::Top, (anchor_y - rect.1).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
     }
-    consider(Edge::Bottom, (anchor_y - bottom).abs(), anchor_x >= left && anchor_x <= right);
-    consider(Edge::Left, (anchor_x - left).abs(), anchor_y >= top && anchor_y <= bottom);
-    consider(Edge::Right, (anchor_x - right).abs(), anchor_y >= top && anchor_y <= bottom);
-    let Some((edge, _)) = best else {
+    consider(Edge::Bottom, (anchor_y - rect.3).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
+    consider(Edge::Left, (anchor_x - rect.0).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
+    consider(Edge::Right, (anchor_x - rect.2).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
+    consider(Edge::Left, (anchor_x - work.0).abs(), true);
+    consider(Edge::Right, (anchor_x - work.2).abs(), true);
+    consider(Edge::Bottom, (anchor_y - work.3).abs(), true);
+    if work.1 + headroom <= anchor_y {
+        consider(Edge::Top, (anchor_y - work.1).abs(), true);
+    }
+    let dwell_ms = cfg_f64(app, "snapDwellMs", 1000.0).clamp(200.0, 3000.0) as u64;
+    match best {
+        Some((edge, _)) => {
+            if state.dwell_edge != Some(edge) {
+                state.dwell_edge = Some(edge);
+                state.dwell_since = Some(Instant::now());
+                if state.preview_armed {
+                    state.preview_armed = false;
+                    emit_edge(app, "preview:none");
+                }
+            } else if !state.preview_armed
+                && state
+                    .dwell_since
+                    .map(|since| since.elapsed() >= Duration::from_millis(dwell_ms))
+                    .unwrap_or(false)
+            {
+                state.preview_armed = true;
+                emit_edge(app, &format!("preview:{}", edge.name()));
+            }
+        }
+        None => {
+            state.dwell_edge = None;
+            state.dwell_since = None;
+            if state.preview_armed {
+                state.preview_armed = false;
+                emit_edge(app, "preview:none");
+            }
+        }
+    }
+    // Landing shadow: how far the ground below is, as a 0..1 fraction.
+    let ground_y = ground_below(state, anchor_x, feet_y, s).map(|(_, y, _, _)| y);
+    if let Some(ground_y) = ground_y {
+        let fraction = ((ground_y - feet_y) as f64 / (700.0 * s)).clamp(0.0, 1.0);
+        if (fraction - state.last_shadow).abs() > 0.03 {
+            state.last_shadow = fraction;
+            let _ = app.emit_to("pet", "karina-shadow", fraction);
+        }
+    }
+}
+
+/// The ground directly below an anchor x: the last foreground window's top
+/// when she is above a usable window, otherwise the taskbar top.
+/// Returns (kind, ground_y, min_x, max_x).
+#[cfg(target_os = "windows")]
+fn ground_below(
+    state: &PerchState,
+    anchor_x: i32,
+    feet_y: i32,
+    s: f64,
+) -> Option<(GroundKind, i32, i32, i32)> {
+    let work = state.last_work?;
+    if let (Some(rect), Some(key)) = (state.last_rect, state.last) {
+        if window_is_ground(rect, work, s)
+            && anchor_x >= rect.0
+            && anchor_x <= rect.2
+            && feet_y <= rect.1 + (30.0 * s).round() as i32
+        {
+            let (min_x, max_x) = window_ground_range(rect, s);
+            return Some((GroundKind::Window(key.0), rect.1, min_x, max_x));
+        }
+    }
+    let (min_x, max_x) = taskbar_ground_range(work, s);
+    Some((GroundKind::Taskbar, work.3, min_x, max_x))
+}
+
+/// Drag released: snap-perch if the dwell preview was armed, umbrella down
+/// to the ground below otherwise (or stay put when umbrella landing is off).
+#[cfg(target_os = "windows")]
+fn handle_drop(app: &AppHandle, state: &mut PerchState) {
+    let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
-    if !pack_has_perch_poses(app) {
+    let (Ok(size), Ok(pos)) = (pet.outer_size(), pet.outer_position()) else {
+        return;
+    };
+    let s = size.width as f64 / 300.0;
+    let anchor_x = pos.x + (150.0 * s).round() as i32;
+    let feet_y = pos.y + (293.0 * s).round() as i32;
+    if let Some(fg) = fg_info() {
+        if !fg.fullscreen {
+            state.last_rect = Some(fg.rect);
+            state.last_work = Some(fg.work);
+            state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
+        }
+    }
+    let preview = if state.preview_armed { state.dwell_edge } else { None };
+    state.dwell_edge = None;
+    state.dwell_since = None;
+    state.preview_armed = false;
+    state.last_shadow = -1.0;
+    let _ = app.emit_to("pet", "karina-shadow", -1.0);
+    if let (Some(edge), Some(rect), Some(work)) = (preview, state.last_rect, state.last_work) {
+        // Dwell-snap: perch straight into the edge, no falling.
+        let (x, y) = edge_position(edge, rect, work, s);
+        let (x, y) = match edge {
+            Edge::Top | Edge::Bottom => (pos.x, y),
+            Edge::Left | Edge::Right => (x, pos.y),
+            Edge::Taskbar => (x, y),
+        };
+        if crawl_to(app, &pet, x, y) {
+            state.mode = Mode::Perch;
+            state.edge = Some(edge);
+            state.placed = Some((x, y));
+            state.arm_switch();
+            emit_edge(app, edge.name());
+        }
         return;
     }
-    let (x, y) = edge_position(edge, rect, work, s);
-    // Keep her along-edge spot where the user dropped her, not the corner.
-    let (x, y) = match edge {
-        Edge::Top | Edge::Bottom => (pos.x, y),
-        Edge::Left | Edge::Right => (x, pos.y),
-        Edge::Taskbar => (x, y),
+    if !cfg_bool(app, "umbrellaLanding", true) {
+        state.mode = Mode::Manual;
+        state.placed = Some((pos.x, pos.y));
+        emit_edge(app, "none");
+        return;
+    }
+    let Some((kind, ground_y, min_x, max_x)) = ground_below(state, anchor_x, feet_y, s) else {
+        state.mode = Mode::Manual;
+        emit_edge(app, "none");
+        return;
     };
+    start_descend(app, state, kind, ground_y, min_x, max_x, anchor_x, feet_y, s);
+}
+
+#[cfg(target_os = "windows")]
+fn start_descend(
+    app: &AppHandle,
+    state: &mut PerchState,
+    kind: GroundKind,
+    ground_y: i32,
+    min_x: i32,
+    max_x: i32,
+    anchor_x: i32,
+    feet_y: i32,
+    s: f64,
+) {
+    let hop = ground_y - feet_y < (130.0 * s).round() as i32;
+    state.descend = Some(Descend {
+        kind,
+        target_y: ground_y,
+        min_x,
+        max_x,
+        x: anchor_x.clamp(min_x, max_x),
+        started: Instant::now(),
+        hop,
+        rect: state.last_rect,
+    });
+    state.mode = Mode::Descend;
+    state.ground = None;
+    emit_edge(app, if hop { "hop" } else { "descend" });
+}
+
+/// One step of ground walking / descending / drop / come-here. Returns true
+/// when it consumed the tick (perch logic should not also run).
+#[cfg(target_os = "windows")]
+fn active_tick(app: &AppHandle, state: &mut PerchState) -> bool {
+    let drop = DROP_REQUESTED.swap(false, Ordering::SeqCst);
+    let come = COME_REQUESTED.swap(false, Ordering::SeqCst);
+    if !drop && !come && state.mode != Mode::Ground && state.mode != Mode::Descend {
+        return false;
+    }
+    // Fullscreen still hides her, whatever she was doing.
+    if let Some(fg) = fg_info() {
+        if fg.fullscreen {
+            if !state.hidden_fullscreen {
+                if let Some(pet) = app.get_webview_window("pet") {
+                    let _ = pet.hide();
+                }
+                state.hidden_fullscreen = true;
+            }
+            return true;
+        }
+        state.last_rect = Some(fg.rect);
+        state.last_work = Some(fg.work);
+        state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
+    }
+    if state.hidden_fullscreen {
+        state.hidden_fullscreen = false;
+        if let Some(pet) = app.get_webview_window("pet") {
+            let _ = pet.show();
+        }
+    }
+    if come {
+        come_here(app, state);
+        return true;
+    }
+    if drop {
+        handle_drop(app, state);
+        return true;
+    }
+    match state.mode {
+        Mode::Descend => descend_step(app, state),
+        Mode::Ground => ground_step(app, state),
+        _ => {}
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn come_here(app: &AppHandle, state: &mut PerchState) {
+    use win32::*;
+    let Some(pet) = app.get_webview_window("pet") else {
+        return;
+    };
+    let Ok(size) = pet.outer_size() else { return };
+    let s = size.width as f64 / 300.0;
+    let mut point = Point { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return;
+    }
+    // Crawl to beside the cursor, then float down to the ground below it.
+    let x = point.x - (150.0 * s).round() as i32;
+    let y = point.y - (210.0 * s).round() as i32;
     if crawl_to(app, &pet, x, y) {
-        state.edge = Some(edge);
+        let feet_y = y + (293.0 * s).round() as i32;
+        if cfg_bool(app, "umbrellaLanding", true) {
+            if let Some((kind, ground_y, min_x, max_x)) =
+                ground_below(state, point.x, feet_y, s)
+            {
+                start_descend(app, state, kind, ground_y, min_x, max_x, point.x, feet_y, s);
+                return;
+            }
+        }
+        state.mode = Mode::Manual;
         state.placed = Some((x, y));
-        state.arm_switch();
-        emit_edge(app, edge.name());
+        emit_edge(app, "none");
     }
+}
+
+#[cfg(target_os = "windows")]
+fn descend_step(app: &AppHandle, state: &mut PerchState) {
+    let Some(pet) = app.get_webview_window("pet") else {
+        return;
+    };
+    let (Ok(size), Ok(pos)) = (pet.outer_size(), pet.outer_position()) else {
+        return;
+    };
+    let s = size.width as f64 / 300.0;
+    let last_work = state.last_work;
+    let Some(descend) = state.descend.as_mut() else {
+        state.mode = Mode::Manual;
+        return;
+    };
+    // Retarget if the ground window moved or vanished mid-descent.
+    if let GroundKind::Window(hwnd) = descend.kind {
+        match window_rect_of(hwnd) {
+            Some(rect) => {
+                if Some(rect) != descend.rect {
+                    descend.rect = Some(rect);
+                    descend.target_y = rect.1;
+                    let (min_x, max_x) = window_ground_range(rect, s);
+                    descend.min_x = min_x;
+                    descend.max_x = max_x;
+                    descend.x = descend.x.clamp(min_x, max_x);
+                }
+            }
+            None => {
+                if let Some(work) = last_work {
+                    let (min_x, max_x) = taskbar_ground_range(work, s);
+                    descend.kind = GroundKind::Taskbar;
+                    descend.target_y = work.3;
+                    descend.min_x = min_x;
+                    descend.max_x = max_x;
+                    descend.x = descend.x.clamp(min_x, max_x);
+                    descend.rect = None;
+                }
+            }
+        }
+    }
+    let feet_y = pos.y + (293.0 * s).round() as i32;
+    let speed = if descend.hop { 340.0 } else { 150.0 } * s;
+    let step = (speed * 0.05).round() as i32;
+    let sway = if descend.hop {
+        0
+    } else {
+        (descend.started.elapsed().as_secs_f64() * 2.4).sin() * 14.0 * s
+    } as i32;
+    let target_x = descend.x + sway - (150.0 * s).round() as i32;
+    if feet_y + step >= descend.target_y {
+        // Touch down: feet exactly on the ground line.
+        let y = descend.target_y - (293.0 * s).round() as i32;
+        let x = descend.x - (150.0 * s).round() as i32;
+        let _ = pet.set_position(PhysicalPosition::new(x, y));
+        let kind = descend.kind;
+        let (min_x, max_x, ground_y, rect) =
+            (descend.min_x, descend.max_x, descend.target_y, descend.rect);
+        state.descend = None;
+        state.mode = Mode::Ground;
+        state.ground = Some(Ground {
+            kind,
+            y: ground_y,
+            min_x,
+            max_x,
+            dir: if state.next_rand() % 2 == 0 { -1 } else { 1 },
+            act: GroundAct::Idle,
+            until: Instant::now() + Duration::from_secs(6 + state.next_rand() % 10),
+            rect,
+        });
+        state.placed = Some((x, y));
+        emit_edge(app, "landed");
+        return;
+    }
+    let _ = pet.set_position(PhysicalPosition::new(target_x, pos.y + step.max(1)));
+}
+
+#[cfg(target_os = "windows")]
+fn ground_step(app: &AppHandle, state: &mut PerchState) {
+    let Some(pet) = app.get_webview_window("pet") else {
+        return;
+    };
+    let (Ok(size), Ok(pos)) = (pet.outer_size(), pet.outer_position()) else {
+        return;
+    };
+    let s = size.width as f64 / 300.0;
+    // Randomness up front: `ground` borrows state.ground for the whole step.
+    let roll = state.next_rand() % 100;
+    let secs_rand = state.next_rand();
+    let flip_rand = state.next_rand();
+    let jump_rand = state.next_rand();
+    let last_work = state.last_work;
+    let Some(ground) = state.ground.as_mut() else {
+        state.mode = Mode::Manual;
+        return;
+    };
+    // Follow the ground window; if it closes/minimizes, float to the taskbar.
+    if let GroundKind::Window(hwnd) = ground.kind {
+        match window_rect_of(hwnd) {
+            Some(rect) => {
+                if Some(rect) != ground.rect {
+                    let old = ground.rect.unwrap_or(rect);
+                    let dx = rect.0 - old.0;
+                    let dy = rect.1 - old.1;
+                    ground.rect = Some(rect);
+                    ground.y = rect.1;
+                    let (min_x, max_x) = window_ground_range(rect, s);
+                    ground.min_x = min_x;
+                    ground.max_x = max_x;
+                    let _ = pet.set_position(PhysicalPosition::new(pos.x + dx, pos.y + dy));
+                    state.placed = Some((pos.x + dx, pos.y + dy));
+                    return;
+                }
+            }
+            None => {
+                let anchor_x = pos.x + (150.0 * s).round() as i32;
+                let feet_y = pos.y + (293.0 * s).round() as i32;
+                state.ground = None;
+                if let Some(work) = last_work {
+                    let (min_x, max_x) = taskbar_ground_range(work, s);
+                    start_descend(
+                        app,
+                        state,
+                        GroundKind::Taskbar,
+                        work.3,
+                        min_x,
+                        max_x,
+                        anchor_x,
+                        feet_y,
+                        s,
+                    );
+                } else {
+                    state.mode = Mode::Manual;
+                    emit_edge(app, "none");
+                }
+                return;
+            }
+        }
+    }
+    let anchor_x = pos.x + (150.0 * s).round() as i32;
+    // Activity cycle: stroll when the user is quiet, rest while they work.
+    if Instant::now() >= ground.until {
+        let stroll = cfg_bool(app, "groundStroll", true);
+        let quiet = user_idle_secs() >= 15;
+        ground.act = if stroll && quiet && roll < 55 {
+            GroundAct::Walk
+        } else if roll < 70 {
+            GroundAct::Idle
+        } else if roll < 82 {
+            GroundAct::Sit
+        } else if roll < 92 {
+            GroundAct::Sleep
+        } else {
+            GroundAct::Stretch
+        };
+        let secs = match ground.act {
+            GroundAct::Walk => 18 + secs_rand % 30,
+            GroundAct::Sleep => 40 + secs_rand % 50,
+            GroundAct::Stretch => 3,
+            _ => 12 + secs_rand % 25,
+        };
+        ground.until = Instant::now() + Duration::from_secs(secs);
+        if ground.act == GroundAct::Walk && flip_rand % 2 == 0 {
+            ground.dir = -ground.dir;
+        }
+        emit_edge(
+            app,
+            &format!(
+                "ground:{}:{}",
+                ground.act.name(),
+                if ground.dir < 0 { "left" } else { "right" }
+            ),
+        );
+    }
+    if ground.act != GroundAct::Walk {
+        return;
+    }
+    // Walk, turning at the ends of the ground. Now and then, at the end of
+    // a window-top ground, she umbrella-jumps down to the taskbar herself.
+    let step = ((58.0 * s * 0.05).round() as i32).max(1) * ground.dir;
+    let next_x = anchor_x + step;
+    if next_x <= ground.min_x || next_x >= ground.max_x {
+        let at_window = matches!(ground.kind, GroundKind::Window(_));
+        if at_window && jump_rand % 4 == 0 {
+            if let Some(work) = last_work {
+                let feet_y = pos.y + (293.0 * s).round() as i32;
+                state.ground = None;
+                let (min_x, max_x) = taskbar_ground_range(work, s);
+                start_descend(
+                    app,
+                    state,
+                    GroundKind::Taskbar,
+                    work.3,
+                    min_x,
+                    max_x,
+                    anchor_x,
+                    feet_y,
+                    s,
+                );
+                return;
+            }
+        }
+        ground.dir = -ground.dir;
+        emit_edge(
+            app,
+            &format!(
+                "ground:walk:{}",
+                if ground.dir < 0 { "left" } else { "right" }
+            ),
+        );
+        return;
+    }
+    let y = ground.y - (293.0 * s).round() as i32;
+    let _ = pet.set_position(PhysicalPosition::new(pos.x + step, y));
+    state.placed = Some((pos.x + step, y));
+}
+
+/// Enter ground mode on the foreground window's top (or the taskbar),
+/// crawling there first. Used by the perch wander instead of an edge.
+#[cfg(target_os = "windows")]
+fn enter_ground(
+    app: &AppHandle,
+    state: &mut PerchState,
+    kind: GroundKind,
+    rect: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    s: f64,
+) -> bool {
+    let Some(pet) = app.get_webview_window("pet") else {
+        return false;
+    };
+    let (ground_y, min_x, max_x) = match kind {
+        GroundKind::Window(_) => {
+            let (min_x, max_x) = window_ground_range(rect, s);
+            (rect.1, min_x, max_x)
+        }
+        GroundKind::Taskbar => {
+            let (min_x, max_x) = taskbar_ground_range(work, s);
+            (work.3, min_x, max_x)
+        }
+    };
+    if max_x - min_x < (120.0 * s).round() as i32 {
+        return false;
+    }
+    let anchor_x = (min_x + max_x) / 2;
+    let x = anchor_x - (150.0 * s).round() as i32;
+    let y = ground_y - (293.0 * s).round() as i32;
+    if !crawl_to(app, &pet, x, y) {
+        return false;
+    }
+    state.mode = Mode::Ground;
+    state.edge = None;
+    state.placed = Some((x, y));
+    state.ground = Some(Ground {
+        kind,
+        y: ground_y,
+        min_x,
+        max_x,
+        dir: if state.next_rand() % 2 == 0 { -1 } else { 1 },
+        act: GroundAct::Idle,
+        until: Instant::now() + Duration::from_secs(4 + state.next_rand() % 8),
+        rect: match kind {
+            GroundKind::Window(_) => Some(rect),
+            GroundKind::Taskbar => None,
+        },
+    });
+    emit_edge(app, "ground:idle:right");
+    true
 }

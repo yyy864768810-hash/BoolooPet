@@ -17,6 +17,7 @@ let fileDropReceived;
 const inboxDrops = [];
 const karinaMessages = [];
 let museChatOpens = 0;
+let karinaDrops = 0;
 let updateState;
 let frame;
 let lastDraw;
@@ -84,7 +85,7 @@ const api = {
   karinaMessagesPoll: async () => karinaMessages.splice(0),
   openMuseChat: () => { museChatOpens++; },
   setClickThrough() {}, autoMoveStop() {}, autoMoveStart() {},
-  dragBegin() {}, dragMove() {}, dragEnd() {},
+  dragBegin() {}, dragMove() {}, dragEnd() {}, karinaDrop() { karinaDrops++; }, onKarinaShadow() { return () => {}; },
   getWindowPosition: async () => [100, 100],
   getWindowCenterTarget: async () => [810, 294],
   moveWindowTo: async (x, y) => { moves.push([x, y]); },
@@ -746,139 +747,33 @@ console.log('Petting, taps, holds, blinking, affinity, reminders, load reactions
   'counters, health plan, dreams, actions, language switch, update notice, feeding and ' +
   'the cat teaser: passed');
 
-// ---------- throwing the pet ----------
-// A drag that ends fast becomes a flight the window drives itself: it keeps moving
-// after the button is up, bounces off the work-area edge Rust reported and stops on
-// its own once the friction has eaten the speed. The drag itself is native
-// (drag_begin / drag_move), so what is asserted here is everything after the release.
+// ---------- dropping the pet (no more throwing) ----------
+// However fast the drag ends, the pet is never thrown: the release hands
+// the decision to Rust (snap-perch after an edge dwell, otherwise an
+// umbrella float-down), and the renderer itself moves nothing.
 const throwDown = (x, y) => canvasEvents.get('mousedown')({ button: 0, offsetX: 120, offsetY: 200, screenX: x, screenY: y, preventDefault() {} });
 const throwMove = (x, y, buttons = 1) => canvasEvents.get('mousemove')({ button: 0, offsetX: 120, offsetY: 200, screenX: x, screenY: y, buttons });
 const throwFrames = (count, step = 16) => { for (let i = 0; i < count; i++) frame(clock += step); };
 
-const beforeThrow = moves.length;
-throwDown(400, 400);
-clock += 10; throwMove(412, 400);
-clock += 10; throwMove(424, 400);
-clock += 10; throwMove(436, 400);
-// Released while still moving: the last sample counts, and the pet flies.
-throwMove(448, 400, 0);
-await tick();                       // the launch reads the window position back
-const launched = moves.length - beforeThrow;
-frame(clock += 16);
-const afterOneFrame = moves.length - beforeThrow;
-assert.ok(afterOneFrame > launched, 'a throw moves the window with no mouse held');
-const thrownXs = moves.slice(beforeThrow).map(([x]) => x);
-assert.ok(thrownXs.some(x => x > 100), `the pet travels after the release (${thrownXs.join(',')})`);
-assert.ok(thrownXs.every(x => x >= -100 && x <= 1720), 'and never leaves the work area');
-assert.match(lastDraw[0]._src, /bulu-airborne/);
-assert.deepEqual(lastDraw.slice(1,3), [192, 0], 'launch starts from the held pose even late in the session');
-const turnStart = drawHistory.length;
-throwFrames(15);
-assert.equal(lastDraw[2], 192, 'the glide follows the one-shot launch');
-const glide = lastDraw.slice(1,3);
-throwFrames(10);
-assert.notDeepEqual(lastDraw.slice(1,3), glide, 'the tail continues to move');
-
-// The flight ends by itself — no timer, the friction runs out.
-for (let i = 0; i < 400; i++) {
-  const last = moves.length;
-  throwFrames(1);
-  if (last === moves.length) break;
-}
-assert.match(lastDraw[0]._src, /bulu-airborne/, 'recover on the paws before sitting');
-assert.ok(drawHistory.slice(turnStart).some(draw => draw[2] === 4*192),
-  'a strong horizontal collision turns through the tucked pose');
-throwFrames(10);
-assert.equal(lastDraw[1], 0, 'front paws planted');
-throwFrames(4);
-assert.match(lastDraw[0]._src, /bulu-airborne/);
-assert.equal(lastDraw[2], 3 * 192, 'stand up through the recovery poses');
-assert.ok(lastDraw[8] < 132, 'sit up from the crouch');
-const settledAt = moves.length;
-throwFrames(30);
-assert.equal(moves.length, settledAt, 'the flight has to come to rest on its own');
-assert.match(lastDraw[0]._src, /bulu\.png/, 'return to rest after landing');
-assert.ok(moves.slice(beforeThrow).length > 20, 'and it was a real flight, not one hop');
-
-// A slow drag is a placement: the pet stays where it was dropped.
-const beforePlace = moves.length;
-throwDown(400, 400);
-clock += 100; throwMove(410, 400);   // >5 px, so this really is a drag
-clock += 100; throwMove(412, 400, 0); // 12 px over 100 ms = a slow placement
-await tick();
-throwFrames(10);
-assert.equal(moves.length, beforePlace, 'putting the pet down must not throw it');
-
-// The complaint this judgement was rewritten for: drag it quickly, stop, let go. The
-// release is sampled from the mouse-up itself, so the hand's last 80 ms of stillness
-// is visible to the model and the pet stays exactly where it was dropped.
-const beforeHeldRelease = moves.length;
-throwDown(400, 400);
-clock += 10; throwMove(440, 400);      // a fast drag…
-clock += 10; throwMove(480, 400);
-clock += 80;                           // …that comes to a stop before the release
-windowEvents.get('mouseup')({ screenX: 480, screenY: 400 });
-await tick();
-throwFrames(10);
-assert.equal(moves.length, beforeHeldRelease, 'drag, stop, release must not throw the pet');
-
-// …but a flick whose hand has already begun to slow down still throws: the *gesture*
-// has to look like a throw, the release only has to be moving. Demanding full speed at
-// the release made a normal "swipe and let go" do nothing at all.
-const beforeSlowTail = moves.length;
-throwDown(400, 400);
-clock += 10; throwMove(430, 400);      // ~3000 px/s
-clock += 10; throwMove(470, 400);      // ~4000 px/s
-clock += 16; throwMove(474, 400, 0);   // 4 px in 16 ms ≈ 250 px/s when it lets go
-await tick();
-throwFrames(6);
-assert.ok(moves.length > beforeSlowTail, 'a flick that is still moving at release must fly');
-
-// A mouse that reports every millisecond — a gaming mouse — has to be able to throw the
-// pet as well. The release used to be judged between the last two events, where a single
-// pixel of movement is 1000 px/s of apparent jitter and the old 2 px floor demanded
-// 2000 px/s: the pet was throwable below 125 Hz and impossible above it.
-const beforeFineMouse = moves.length;
-throwDown(400, 400);
-for (let i = 1; i <= 40; i++) {
-  clock += 1;
-  throwMove(400 + Math.round(i * 0.7), 400);  // 700 px/s at one event per millisecond
-}
-clock += 1;
-throwMove(428, 400, 0);
-await tick();
-throwFrames(6);
-assert.ok(moves.length > beforeFineMouse, 'a 1000 Hz mouse can throw the pet');
-
-// Catching a pet in mid-air ends the flight where it was caught. (No `hit` check on
-// the rotated pose: the press lands on the pet's own box, as it does for any drag.)
+const beforeDrop = moves.length;
+const dropsBefore = karinaDrops;
 throwDown(400, 400);
 clock += 10; throwMove(440, 400);
-clock += 10; throwMove(480, 400, 0);
+clock += 10; throwMove(480, 400);
+throwMove(520, 400, 0);           // released while moving fast: still no throw
 await tick();
-throwFrames(3);
-const caughtAt = moves.length;
-throwDown(400, 400);
-throwFrames(6);
-assert.equal(moves.length, caughtAt, 'grabbing a flying pet stops it');
-windowEvents.get('mouseup')();
+throwFrames(20);
+assert.equal(moves.length, beforeDrop, 'a fast release must not throw the pet');
+assert.equal(karinaDrops, dropsBefore + 1, 'the drop decision goes to Rust exactly once');
 
-// A launch may be waiting on either native query. Even a short catch that
-// was already released when the answer arrived invalidates the old flight.
-const originalBounds = api.flightBounds;
-let answer;
-api.flightBounds = () => new Promise(resolve => { answer = resolve; });
+// A slow placement is also a drop decision for Rust, not a renderer move.
 throwDown(400, 400);
-clock += 15; throwMove(450, 410);
-clock += 15; throwMove(510, 420, 0);
-await tick();
-throwDown(510, 420);
-windowEvents.get('mouseup')();
-answer(await originalBounds());
+clock += 100; throwMove(410, 400);
+clock += 100; throwMove(412, 400, 0);
 await tick();
 throwFrames(10);
-assert.equal(moves.length, caughtAt, 'a late bounds reply cannot launch an old gesture');
-api.flightBounds = originalBounds;
+assert.equal(moves.length, beforeDrop, 'putting the pet down moves nothing in the renderer');
+assert.equal(karinaDrops, dropsBefore + 2, 'every drag release is one drop decision');
 assert.ok(!browser.__petError, browser.__petError);
 
-console.log('Thrown pet: launch, bounce off the work area, friction stop, catch: passed');
+console.log('Dropped pet: no throw, Rust decides snap vs umbrella descent: passed');

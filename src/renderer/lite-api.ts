@@ -113,6 +113,8 @@
       return () => stops.forEach(stop => stop());
     },
     onPerchEdge: (callback: (edge: string) => void) => subscribe<string>('perch-edge', callback),
+    onKarinaShadow: (callback: (fraction: number) => void) => subscribe<number>('karina-shadow', callback),
+    karinaDrop: () => send('karina_drop'),
     onTypingCheer: (callback: () => void) => subscribe<unknown>('typing-cheer', () => callback()),
     onIdleCheck: (callback: () => void) => subscribe<unknown>('idle-check', () => callback()),
     onWakeGreeting: (callback: () => void) => subscribe<unknown>('wake-greeting', () => callback()),

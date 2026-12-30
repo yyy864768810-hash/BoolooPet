@@ -424,6 +424,12 @@ interface AppConfig {
    * older config files, which reads as off.
    */
   perchOnWindow?: boolean;
+  /** Stroll on window-top / taskbar-top ground planes (perch.rs). */
+  groundStroll?: boolean;
+  /** Umbrella float-down to the ground below when dropped over blank space. */
+  umbrellaLanding?: boolean;
+  /** Drag dwell at an edge (ms) before the snap preview arms. */
+  snapDwellMs?: number;
   /** Outfit pose set (`outfit-<name>-…` pack animations); '' = normal. */
   outfit?: string;
   /** Active built-in skin id or imported PetPack id. */
@@ -622,6 +628,10 @@ interface PetApi {
   onFileDragHover(cb: (hovering: boolean, position?: { x: number; y: number }) => void): () => void;
   /** The edge the pet is draped over ('top'|'bottom'|'left'|'right'|'none'). */
   onPerchEdge(cb: (edge: string) => void): () => void;
+  /** Landing-shadow distance while dragging: 0..1, -1 hides it. */
+  onKarinaShadow(cb: (fraction: number) => void): () => void;
+  /** Drag released: Rust decides snap-perch vs umbrella descent. */
+  karinaDrop(): void;
   /** Sustained fast typing was noticed (rate only, never key content). */
   onTypingCheer(cb: () => void): () => void;
   /** Half an hour without mouse/keyboard (never late at night). */

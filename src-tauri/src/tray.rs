@@ -113,7 +113,7 @@ fn show_menu_at(app: &AppHandle, pointer: PhysicalPosition<f64>) -> Result<(), S
             .title("Booloo menu")
             // Height matches html/body in src/renderer/lite-menu.css: the affinity
             // line, 5 actions, the feeding/toy pair, the reminder entry, reset and quit.
-            .inner_size(188.0, 464.0)
+            .inner_size(188.0, 572.0)
             .decorations(false)
             .resizable(false)
             .transparent(true)
@@ -180,6 +180,9 @@ pub async fn pet_menu_action(app: AppHandle, action: String) -> Result<(), Strin
         // reminder section so the user can type the line right away.
         "reminders" => crate::window::open_settings(app, Some("reminders".to_string())).await,
         "reset" => { crate::window::center_pet(&app); Ok(()) },
+        "come" => { crate::perch::karina_come_here(); Ok(()) },
+        "sleep" => app.emit_to("pet", "pet-action", "sleep-now").map_err(|e| e.to_string()),
+        "hide" => { crate::perch::karina_hide_temp(); Ok(()) },
         "quit" => { app.exit(0); Ok(()) },
         _ => Err("unknown menu action".into()),
     }

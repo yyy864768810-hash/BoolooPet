@@ -64,6 +64,12 @@ pub fn defaults() -> Value {
         // Sit on the foreground window's top edge (Windows only, perch.rs).
         // Off by default: it takes over the pet's position, which is a choice.
         "perchOnWindow": false,
+        // Ground planes (window top / taskbar top) she can stroll on,
+        // umbrella float-down when dropped over blank space, and how long
+        // a drag must dwell at an edge before the snap preview arms.
+        "groundStroll": true,
+        "umbrellaLanding": true,
+        "snapDwellMs": 1000,
         "outfit": "",
         "fileDropReactions": true,
         "standReminderEnabled": true,
