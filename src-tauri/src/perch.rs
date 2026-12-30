@@ -184,8 +184,13 @@ struct PerchState {
     mode: Mode,
     ground: Option<Ground>,
     descend: Option<Descend>,
-    /// Drag dwell near an edge: candidate edge + since when + preview armed.
-    dwell_edge: Option<Edge>,
+    /// Drag dwell near an edge: candidate (edge, is-screen-edge) + since
+    /// when + preview armed. Screen edges are left/right/bottom (the
+    /// taskbar top) only — never the screen top.
+    dwell_target: Option<(Edge, bool)>,
+    /// Perched on a screen edge by an explicit drag-snap: she stays there
+    /// until dragged away / peek / come-here, window perch never steals her.
+    screen_perch: Option<Edge>,
     dwell_since: Option<Instant>,
     preview_armed: bool,
     /// Last shadow fraction emitted during a drag (throttle).
@@ -217,7 +222,8 @@ impl PerchState {
             mode: Mode::Perch,
             ground: None,
             descend: None,
-            dwell_edge: None,
+            dwell_target: None,
+            screen_perch: None,
             dwell_since: None,
             preview_armed: false,
             last_shadow: -1.0,
@@ -288,7 +294,7 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         .and_then(|state| state.get("perchOnWindow").as_bool())
         == Some(true);
     if !enabled && !PEEK_REQUESTED.load(Ordering::SeqCst) && state.peek_until.is_none()
-        && state.edge.is_some()
+        && state.edge.is_some() && state.screen_perch.is_none()
     {
         // Forget the perch, so switching it back on places the pet at once.
         // (The thread keeps running: fullscreen hiding works regardless.)
@@ -331,6 +337,7 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         .map(|state| state.0.lock().unwrap().is_some())
         .unwrap_or(false);
     if dragging {
+        state.screen_perch = None;
         state.mode = Mode::Manual;
         state.ground = None;
         state.descend = None;
@@ -569,6 +576,16 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
     }
     state.last_rect = Some((rect.left, rect.top, rect.right, rect.bottom));
     state.last_work = Some((work.left, work.top, work.right, work.bottom));
+    // A screen-edge perch the user dragged her into is sticky: no window
+    // perch / ground wander steals her back. A peek request overrides it.
+    // (Fullscreen hiding above still applies.)
+    if state.screen_perch.is_some() {
+        if PEEK_REQUESTED.load(Ordering::SeqCst) {
+            state.screen_perch = None;
+        } else {
+            return;
+        }
+    }
     let key: PerchKey = (foreground as isize, rect.left, rect.top, rect.right, rect.bottom);
     let Some(pet) = app.get_webview_window("pet") else {
         return;
@@ -1006,6 +1023,20 @@ fn pet_scale_of(app: &AppHandle) -> f64 {
     cfg_f64(app, "petScale", 1.0).clamp(0.65, 1.6)
 }
 
+/// Work area of the monitor the pet window is currently on, as
+/// (left, top, right, bottom). Its bottom is the taskbar's top edge.
+#[cfg(target_os = "windows")]
+fn pet_work_area(pet: &tauri::WebviewWindow) -> Option<(i32, i32, i32, i32)> {
+    let monitor = pet.current_monitor().ok().flatten()?;
+    let area = monitor.work_area();
+    Some((
+        area.position.x,
+        area.position.y,
+        area.position.x + area.size.width as i32,
+        area.position.y + area.size.height as i32,
+    ))
+}
+
 /// While dragging: watch for an edge dwell (snap preview) and report the
 /// landing-shadow distance. Never moves the window.
 #[cfg(target_os = "windows")]
@@ -1029,37 +1060,59 @@ fn drag_watch(app: &AppHandle, state: &mut PerchState) {
             state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
         }
     }
-    let (Some(rect), Some(work)) = (state.last_rect, state.last_work) else {
-        return;
+    // Screen edges come from the pet's own monitor so they work even with
+    // no eligible foreground window (desktop, shell) and on any display.
+    let screen_work = pet_work_area(&pet).or(state.last_work);
+    if state.last_work.is_none() {
+        state.last_work = screen_work;
+    }
+    let rect_work = match (state.last_rect, state.last_work) {
+        (Some(rect), Some(work)) => Some((rect, work)),
+        _ => None,
     };
-    // Nearest edge within reach, window edges and work-area (screen) edges.
+    if rect_work.is_none() && screen_work.is_none() {
+        return;
+    }
+    // Nearest edge within reach. Window edges measure anchor distance (the
+    // anchor can cross a window edge). Screen edges must measure the
+    // *body's* gap to the edge: dragging clamps her visible box inside the
+    // work area, so the anchor (window centre) can never get closer than
+    // roughly a half body width to a side edge, or 83 logical px (feet at
+    // y=293, anchor at y=210) to the taskbar top — an anchor-distance
+    // threshold would never fire there. Screen top is deliberately not a
+    // snap target: releasing there is a blank-area umbrella landing.
     let threshold = (56.0 * s).round() as i32;
     let headroom = (148.0 * pet_scale_of(app) * 1.1 * 0.56 * s).round() as i32;
-    let mut best: Option<(Edge, i32)> = None;
-    let mut consider = |edge: Edge, distance: i32, along_ok: bool| {
-        if along_ok && distance <= threshold
-            && best.map(|(_, d)| distance < d).unwrap_or(true)
-        {
-            best = Some((edge, distance));
+    let mut best: Option<((Edge, bool), i32)> = None;
+    let mut consider = |edge: Edge, screen: bool, gap: i32, along_ok: bool| {
+        if along_ok && gap <= threshold && best.map(|(_, d)| gap < d).unwrap_or(true) {
+            best = Some(((edge, screen), gap));
         }
     };
-    if rect.1 - work.1 >= headroom {
-        consider(Edge::Top, (anchor_y - rect.1).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
+    if let Some((rect, work)) = rect_work {
+        if rect.1 - work.1 >= headroom {
+            consider(Edge::Top, false, (anchor_y - rect.1).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
+        }
+        consider(Edge::Bottom, false, (anchor_y - rect.3).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
+        consider(Edge::Left, false, (anchor_x - rect.0).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
+        consider(Edge::Right, false, (anchor_x - rect.2).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
     }
-    consider(Edge::Bottom, (anchor_y - rect.3).abs(), anchor_x >= rect.0 && anchor_x <= rect.2);
-    consider(Edge::Left, (anchor_x - rect.0).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
-    consider(Edge::Right, (anchor_x - rect.2).abs(), anchor_y >= rect.1 && anchor_y <= rect.3);
-    consider(Edge::Left, (anchor_x - work.0).abs(), true);
-    consider(Edge::Right, (anchor_x - work.2).abs(), true);
-    consider(Edge::Bottom, (anchor_y - work.3).abs(), true);
-    if work.1 + headroom <= anchor_y {
-        consider(Edge::Top, (anchor_y - work.1).abs(), true);
+    if let Some(work) = screen_work {
+        // Half her drawn body width (logical), so gap ~0 when the clamp
+        // has her pressed flush against the screen edge.
+        let half_body = (72.0 * pet_scale_of(app) * s).round() as i32;
+        let feet_gap = (83.0 * s).round() as i32;
+        consider(Edge::Left, true, anchor_x - work.0 - half_body, anchor_y >= work.1 && anchor_y <= work.3);
+        consider(Edge::Right, true, work.2 - anchor_x - half_body, anchor_y >= work.1 && anchor_y <= work.3);
+        // Bottom screen edge = the taskbar's top edge line (work.3).
+        consider(Edge::Bottom, true, work.3 - anchor_y - feet_gap, anchor_x >= work.0 && anchor_x <= work.2);
     }
     let dwell_ms = cfg_f64(app, "snapDwellMs", 1000.0).clamp(200.0, 3000.0) as u64;
     match best {
-        Some((edge, _)) => {
-            if state.dwell_edge != Some(edge) {
-                state.dwell_edge = Some(edge);
+        Some((target, _)) => {
+            let edge = target.0;
+            if state.dwell_target != Some(target) {
+                state.dwell_target = Some(target);
                 state.dwell_since = Some(Instant::now());
                 if state.preview_armed {
                     state.preview_armed = false;
@@ -1076,7 +1129,7 @@ fn drag_watch(app: &AppHandle, state: &mut PerchState) {
             }
         }
         None => {
-            state.dwell_edge = None;
+            state.dwell_target = None;
             state.dwell_since = None;
             if state.preview_armed {
                 state.preview_armed = false;
@@ -1140,29 +1193,66 @@ fn handle_drop(app: &AppHandle, state: &mut PerchState) {
             state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
         }
     }
-    let preview = if state.preview_armed { state.dwell_edge } else { None };
-    state.dwell_edge = None;
+    // Screen-edge snap / blank-area landing still need a work area when no
+    // eligible foreground window was ever seen (e.g. dropped on desktop).
+    if state.last_work.is_none() {
+        state.last_work = pet_work_area(&pet);
+    }
+    let preview = if state.preview_armed { state.dwell_target } else { None };
+    state.dwell_target = None;
     state.dwell_since = None;
     state.preview_armed = false;
     state.last_shadow = -1.0;
     let _ = app.emit_to("pet", "karina-shadow", -1.0);
-    if let (Some(edge), Some(rect), Some(work)) = (preview, state.last_rect, state.last_work) {
-        // Dwell-snap: perch straight into the edge, no falling.
-        let (x, y) = edge_position(edge, rect, work, s);
-        let (x, y) = match edge {
-            Edge::Top | Edge::Bottom => (pos.x, y),
-            Edge::Left | Edge::Right => (x, pos.y),
-            Edge::Taskbar => (x, y),
+    if let Some((edge, screen)) = preview {
+        // Dwell-snap: perch straight into the edge, no falling. Screen
+        // edges pin the anchor to the screen edge line itself (bottom =
+        // taskbar top, work.3), keeping her place along the edge; window
+        // edges keep the existing rect-based placement.
+        let placed = if screen {
+            pet_work_area(&pet).or(state.last_work).map(|work| {
+                let anchor_y = pos.y + (210.0 * s).round() as i32;
+                let (ax, ay) = match edge {
+                    Edge::Left => (work.0, anchor_y.clamp(work.1 + (130.0 * s).round() as i32, work.3 - (90.0 * s).round() as i32)),
+                    Edge::Right => (work.2, anchor_y.clamp(work.1 + (130.0 * s).round() as i32, work.3 - (90.0 * s).round() as i32)),
+                    // Head + paws over the taskbar's top edge, body below it.
+                    Edge::Bottom => (anchor_x.clamp(work.0 + (80.0 * s).round() as i32, work.2 - (80.0 * s).round() as i32), work.3),
+                    _ => (anchor_x, anchor_y),
+                };
+                (ax - (150.0 * s).round() as i32, ay - (210.0 * s).round() as i32)
+            })
+        } else {
+            match (state.last_rect, state.last_work) {
+                (Some(rect), Some(work)) => {
+                    let (x, y) = edge_position(edge, rect, work, s);
+                    Some(match edge {
+                        Edge::Top | Edge::Bottom => (pos.x, y),
+                        Edge::Left | Edge::Right => (x, pos.y),
+                        Edge::Taskbar => (x, y),
+                    })
+                }
+                _ => None,
+            }
         };
-        if crawl_to(app, &pet, x, y) {
-            state.mode = Mode::Perch;
-            state.edge = Some(edge);
-            state.placed = Some((x, y));
-            state.arm_switch();
-            emit_edge(app, edge.name());
+        if let Some((x, y)) = placed {
+            if crawl_to(app, &pet, x, y) {
+                state.mode = Mode::Perch;
+                state.edge = Some(edge);
+                state.placed = Some((x, y));
+                if screen {
+                    // Sticky: no timed wander, no window-perch steal.
+                    state.screen_perch = Some(edge);
+                    state.next_switch = None;
+                } else {
+                    state.screen_perch = None;
+                    state.arm_switch();
+                }
+                emit_edge(app, edge.name());
+            }
+            return;
         }
-        return;
     }
+    state.screen_perch = None;
     if !cfg_bool(app, "umbrellaLanding", true) {
         state.mode = Mode::Manual;
         state.placed = Some((pos.x, pos.y));
@@ -1189,6 +1279,7 @@ fn start_descend(
     feet_y: i32,
     s: f64,
 ) {
+    state.screen_perch = None;
     let hop = ground_y - feet_y < (130.0 * s).round() as i32;
     state.descend = Some(Descend {
         kind,
@@ -1254,6 +1345,7 @@ fn active_tick(app: &AppHandle, state: &mut PerchState) -> bool {
 #[cfg(target_os = "windows")]
 fn come_here(app: &AppHandle, state: &mut PerchState) {
     use win32::*;
+    state.screen_perch = None;
     let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
