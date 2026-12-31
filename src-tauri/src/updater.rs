@@ -352,10 +352,15 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Read the update preferences fresh from config at every check/download/
+/// state read (never cached at startup), so toggling auto-check or
+/// auto-download in Settings takes effect without a restart (C21). Missing
+/// keys default OFF: this fork must never auto-replace itself with the
+/// upstream build (A1; config.rs also migrates stored `true`s off once).
 fn read_prefs(config: &ConfigState) -> (bool, bool, String) {
     (
-        config.get("updateAutoCheck").as_bool().unwrap_or(true),
-        config.get("updateAutoDownload").as_bool().unwrap_or(true),
+        config.get_bool("updateAutoCheck", false),
+        config.get_bool("updateAutoDownload", false),
         config
             .get("updateChannel")
             .as_str()
@@ -472,6 +477,19 @@ pub fn update_get_state(app: AppHandle, config: State<'_, ConfigState>) -> Updat
     match read_cache(&app) {
         Some(cache) => cached_state(&app, &config, &cache, false),
         None => base_state(&app, &config, "idle"),
+    }
+}
+
+/// Re-emit the update state after a preference toggle, so the pet and the
+/// settings panel pick up the new auto-check/auto-download values at once
+/// instead of at the next launch (C21).
+pub fn refresh_state(app: &AppHandle) {
+    if let Some(config) = app.try_state::<ConfigState>() {
+        let state = match read_cache(app) {
+            Some(cache) => cached_state(app, &config, &cache, false),
+            None => base_state(app, &config, "idle"),
+        };
+        emit_state(app, &state);
     }
 }
 

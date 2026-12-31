@@ -13,6 +13,9 @@ let locale = 'zh';
 let configChanged;
 let actionReceived;
 let idleCheckReceived;
+let typingCheerReceived;
+let clipboardReceived;
+let fileHoverReceived;
 let perchEdgeReceived;
 let careReceived;
 let fileDropReceived;
@@ -100,8 +103,27 @@ const api = {
   karinaWeatherActive: active => { weatherHoldCalls.push(active); },
   onIdleCheck: callback => { idleCheckReceived = callback; },
   onPerchEdge: callback => { perchEdgeReceived = callback; },
-  onKarinaShadow: () => {}, onFileDragHover: () => {},
-  onTypingCheer: () => {}, onWakeGreeting: () => {}, onClipboardLong: () => {},
+  onKarinaShadow: () => {},
+  onFileDragHover: callback => { fileHoverReceived = callback; },
+  onTypingCheer: callback => { typingCheerReceived = callback; },
+  onWakeGreeting: () => {},
+  onClipboardLong: callback => { clipboardReceived = callback; },
+  petList: async () => ({ pets: [{
+    id: 'karina', url: 'data:image/png;base64,AA',
+    manifest: {
+      sprite: { frameWidth: 100, frameHeight: 100, columns: 4, scale: 1 },
+      animations: {
+        idle: { frames: [0], fps: 2 }, click: { frames: [1], fps: 2 },
+        wave: { frames: [2], fps: 2 }, yawn: { frames: [3], fps: 2 },
+        stretch: { frames: [4], fps: 2 }, scratch: { frames: [5], fps: 2 },
+        sleep: { frames: [6], fps: 2 }, walk: { frames: [7], fps: 2 },
+        held: { frames: [8], fps: 2 },
+        'perch-top': { frames: [9], fps: 2, anchorX: 0.5, anchorY: 0.61 },
+        'perch-bottom': { frames: [10], fps: 2, anchorX: 0.5, anchorY: 0.78 },
+        'perch-side': { frames: [11], fps: 2, anchorX: 0.4, anchorY: 0.53 },
+      },
+    },
+  }] }),
   setClickThrough() {}, autoMoveStop() {}, autoMoveStart() {},
   dragBegin() {}, dragMove() {}, dragEnd() {}, karinaDrop() { karinaDrops++; },
   getWindowPosition: async () => [100, 100],
@@ -142,6 +164,8 @@ const browser = {
 };
 const context = {
   window: browser, document: {
+    hidden: false,
+    addEventListener() {},
     body: { style: {} },
     documentElement: {},
     querySelectorAll: () => [],
@@ -156,6 +180,8 @@ const context = {
     set src(url) {
       this._src = url;
       this.naturalWidth = (url.endsWith('bulu.png') ? 4 : url.includes('airborne') ? 8 : 16) * 192;
+      this.naturalHeight = this.naturalWidth;
+      if (this.onload) queueMicrotask(() => this.onload());
     }
   },
   performance: { now: () => clock }, Date: FakeDate,
@@ -164,6 +190,7 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-i18n.js'), 'utf8'), context);
+vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-image.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-day.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-affinity.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-achievements.js'), 'utf8'), context);
@@ -181,6 +208,9 @@ vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-pet-timing.
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-pet-outline.js'), 'utf8'), context);
 vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-app.js'), 'utf8'), context);
 await new Promise(resolve => setImmediate(resolve));
+/** The boot-time startup-weather attempt, saved for the blocked-then-plays test. */
+const startupWeatherCallback = timeoutCallbacks.find(t => t.delay === 6000)?.callback;
+assert.ok(startupWeatherCallback, 'startup weather should be scheduled at boot');
 
 // The first drawn frame is the resting state: it comes from the base sheet's idle
 // row (192 px cells, row 0) and is a still pose.
@@ -448,6 +478,8 @@ assert.equal(transforms.some(([x]) => x < 0), true, 'the first rightward drag mo
 // events must not re-trigger the bubble.
 const update = (status, extra = {}) => updateState({ status, currentVersion: '0.6.5',
   autoCheck: true, autoDownload: true, channel: 'stable', ...extra });
+windowEvents.get('mouseup')(); // not dragging: the announce gate is open
+clock += 7000; // the Karina message bubble (higher priority) has expired
 update('available', { version: '0.9.0', autoDownload: false });
 assert.equal(speech.textContent, '✨ 发现新版本 v0.9.0，去设置里就能下载～');
 const announced = speechCount;
@@ -689,6 +721,8 @@ clock += 6 * 60 * 60_000;
 frame(clock);
 assert.equal(careHunger(), 100, 'a long stretch between meals fills the hunger meter');
 assert.ok(careHunger() > hungerStart, 'and it can only climb');
+clock += 21_000; // let the nap the long stretch caused end: hunger defers while asleep
+frame(clock);
 wallClock += 1000;
 intervals[0]();
 assert.equal(speech.textContent, '饿扁了…有吃的吗？', 'a starving pet asks for food');
@@ -830,7 +864,9 @@ throwFrames(10);
 assert.equal(browser.__boolooLiteState().weather, null,
   'weather must not resume after the drop');
 
-// Scheduled but not yet started, then dragged: the pending start dies too.
+// Scheduled but not yet started, then dragged: drag cancels a playing
+// moment, but a pending one is still owed and plays once she is put down
+// somewhere it fits.
 timeoutCallbacks.length = 0;
 idleCheckReceived();
 const pending = timeoutCallbacks.find(t => t.delay === 7000);
@@ -840,8 +876,11 @@ throwMove(460, 400, 0);
 await tick();
 pending.callback();
 await tick();
-assert.equal(browser.__boolooLiteState().weather, null,
-  'a weather start scheduled before the drag must not fire after it');
+assert.equal(browser.__boolooLiteState().weather, 'rain',
+  'a pending weather start must survive a drag and play after it');
+perchEdgeReceived('bottom');
+assert.equal(browser.__boolooLiteState().weather, null, 'and a perch arrival cancels it again');
+perchEdgeReceived('none');
 assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Weather vs drag: drag cancels, drop does not resume: passed');
@@ -891,3 +930,209 @@ assert.equal(weatherHoldCalls.at(-1), false,
 assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Weather hold: up at start, down at natural end/cancel: passed');
+
+// ---------- announce gate + bubble priorities ----------
+// While the sign is up (or she is hidden/dragging/asleep) messages and
+// timers defer without consuming anything; queued messages re-check the
+// gate when they fire instead of overriding the sign.
+const fireTimers = (delay) => {
+  const due = timeoutCallbacks.filter(t => t.delay === delay);
+  for (const t of due) timeoutCallbacks.splice(timeoutCallbacks.indexOf(t), 1);
+  due.forEach(t => t.callback());
+  return due.length;
+};
+config({ ...quiet, statsDays: [dayKeyOf(wallClock)] });
+perchEdgeReceived('none');
+clock += 30_000; // wake from any nap: this block tests the sign gate, not sleep
+frame(clock);
+speech.hidden = true;
+sign.hidden = false;
+sign.textContent = '⏰ 交周报';
+karinaMessages.push({ id: 'gate-1', text: '门后的消息' });
+wallClock += 21_000;
+intervals[0]();
+await tick();
+assert.equal(karinaMessages.length, 1, 'a message behind the sign is not consumed');
+assert.notEqual(speech.textContent, '门后的消息', 'and does not override the sign');
+sign.hidden = true;
+wallClock += 4000;
+intervals[0]();
+await tick();
+assert.equal(speech.textContent, '门后的消息', 'the message announces once the gate opens');
+assert.equal(browser.__boolooLiteState().speechPriority, 3, 'a Karina message is top priority');
+
+// A queued second message re-checks the gate at fire time.
+karinaMessages.push({ id: 'gate-2', text: '第一条' }, { id: 'gate-3', text: '第二条' });
+wallClock += 21_000;
+intervals[0]();
+await tick();
+assert.equal(speech.textContent, '第一条');
+sign.hidden = false;
+fireTimers(7000);
+await tick();
+assert.equal(speech.textContent, '第一条', 'the queued message waits behind the sign');
+assert.equal(sign.hidden, false, 'and the sign is not overridden');
+sign.hidden = true;
+fireTimers(3000);
+await tick();
+assert.equal(speech.textContent, '第二条', 'then it announces, not dropped');
+
+// Typing cheer / clipboard prompt respect their toggles and the gate.
+clock += 7000;
+speech.hidden = true;
+config({ ...quiet, typingCheerEnabled: false, clipboardPromptEnabled: false });
+typingCheerReceived();
+clipboardReceived();
+assert.equal(speech.hidden, true, 'disabled typing cheer / clipboard prompt stay silent');
+config({ ...quiet, typingCheerEnabled: true, clipboardPromptEnabled: true });
+sign.hidden = false;
+typingCheerReceived();
+assert.equal(speech.hidden, true, 'typing cheer defers behind the sign');
+sign.hidden = true;
+fireTimers(2000);
+assert.equal(speech.hidden, false, 'and cheers once the gate opens');
+clock += 5000;
+speech.hidden = true;
+clipboardReceived();
+assert.match(speech.textContent, /总结/, 'clipboard prompt speaks when enabled and free');
+console.log('Announce gate: deferral, queue re-check, toggles: passed');
+
+// ---------- startup weather: blocked by perch, then plays once ----------
+config({ ...quiet });
+speech.hidden = true;
+perchEdgeReceived('left');
+startupWeatherCallback();
+await tick();
+assert.equal(browser.__boolooLiteState().weather, null, 'startup weather cannot play side-perched');
+assert.equal(browser.__boolooLiteState().weatherPending, true, 'but it stays owed');
+fireTimers(5000);
+await tick();
+assert.equal(browser.__boolooLiteState().weather, null, 'blocked retries do not consume it');
+assert.equal(browser.__boolooLiteState().weatherPending, true);
+perchEdgeReceived('none');
+fireTimers(1500);
+await tick();
+assert.equal(browser.__boolooLiteState().weather, 'rain',
+  'startup weather plays once she is somewhere it fits');
+assert.equal(browser.__boolooLiteState().weatherPending, false, 'and is no longer owed');
+perchEdgeReceived('bottom');
+perchEdgeReceived('none');
+console.log('Startup weather: perch-blocked waits, then plays: passed');
+
+// ---------- file-drop switches are separate ----------
+config({ ...quiet, fileDropReactions: false, fileDropInboxEnabled: true,
+  statsDays: [dayKeyOf(wallClock)] });
+speech.hidden = true;
+speech.textContent = '';
+const inboxBefore = inboxDrops.length;
+fileDropReceived({ paths: ['C:\\work\\a.pdf'], position: { x: 300, y: 350 } });
+await tick();
+assert.equal(inboxDrops.length, inboxBefore + 1, 'reactions off still transfers to the inbox');
+assert.equal(speech.textContent, '', 'but no reaction bubble');
+config({ ...quiet, fileDropReactions: true, fileDropInboxEnabled: false,
+  statsDays: [dayKeyOf(wallClock)] });
+fileDropReceived({ paths: ['C:\\work\\b.pdf'], position: { x: 300, y: 350 } });
+await tick();
+assert.equal(inboxDrops.length, inboxBefore + 1, 'inbox off does not transfer');
+assert.notEqual(speech.textContent, '', 'but the reaction bubble still shows');
+console.log('File drop: bubble and inbox switches are independent: passed');
+
+// ---------- perch pose priority + right preview mirror ----------
+config({ ...quiet, skin: 'pack', currentPetId: 'karina' });
+await tick();
+await tick();
+const perchSideFrame = [300, 200];
+const sleepFrame = [200, 100];
+perchEdgeReceived('left');
+frame(clock += 16);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'side perch draws the perch pose');
+for (const action of ['wave', 'yawn', 'stretch', 'scratch']) {
+  actionReceived(action);
+  frame(clock += 100);
+  assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame,
+    `${action} while side-perched must not swap to a standing pose`);
+  frame(clock += 2600);
+}
+fileHoverReceived(true, { x: 300, y: 350 });
+frame(clock += 16);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'file hover keeps the perch pose');
+fileHoverReceived(false);
+careReceived('tray');
+frame(clock += 16);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'the tray keeps the perch pose');
+tap(150, 175);
+windowEvents.get('mouseup')();
+careReceived('toy');
+frame(clock += 1100);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'the toy pounce keeps the perch pose');
+tap(150, 175);
+windowEvents.get('mouseup')();
+clock += 400;
+tap(120, 175);
+clock += 100;
+tap(120, 175);
+frame(clock += 100);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'double-tap wave keeps the perch pose');
+assert.equal(hearts.hidden, false, 'double tap still shows hearts');
+frame(clock += 2600);
+canvasEvents.get('mousedown')({ button: 0, offsetX: 120, offsetY: 175, screenX: 100, screenY: 100 });
+frame(clock += 800);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'long-press scratch keeps the perch pose');
+windowEvents.get('mouseup')();
+frame(clock += 2600);
+
+// Taskbar seat: same anchor rule.
+perchEdgeReceived('taskbar');
+actionReceived('wave');
+frame(clock += 100);
+assert.deepEqual(lastDraw.slice(1, 3), sleepFrame, 'wave on the taskbar seat keeps the seat pose');
+frame(clock += 2600);
+fileHoverReceived(true, { x: 300, y: 350 });
+frame(clock += 16);
+assert.deepEqual(lastDraw.slice(1, 3), sleepFrame, 'file hover on the seat keeps the seat pose');
+fileHoverReceived(false);
+
+// Top perch is unaffected: a wave still swaps pose there.
+perchEdgeReceived('top');
+actionReceived('wave');
+frame(clock += 100);
+assert.deepEqual(lastDraw.slice(1, 3), [200, 0], 'top perch wave uses the wave pose');
+frame(clock += 2600);
+
+// Right snap preview mirrors the side pose; left does not.
+throwDown(400, 400);
+clock += 10; throwMove(430, 400);
+perchEdgeReceived('preview:right');
+transforms.length = 0;
+frame(clock += 16);
+assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'right preview draws the side pose');
+assert.ok(transforms.some(([x]) => x === -1), 'right preview mirrors it');
+perchEdgeReceived('preview:left');
+transforms.length = 0;
+frame(clock += 16);
+assert.ok(!transforms.some(([x]) => x === -1), 'left preview does not mirror');
+throwMove(460, 400, 0);
+await tick();
+assert.equal(browser.__boolooLiteState().previewEdge, null, 'release clears the preview');
+console.log('Perch pose priority + right preview mirror: passed');
+
+// ---------- flag watchdogs ----------
+perchEdgeReceived('preview:right');
+frame(clock += 16);
+assert.equal(browser.__boolooLiteState().previewEdge, null,
+  'a preview with no drag behind it is cleared');
+perchEdgeReceived('descend');
+assert.equal(browser.__boolooLiteState().descending, true);
+frame(clock += 21_000);
+assert.equal(browser.__boolooLiteState().descending, false, 'a stuck descent times out');
+fileHoverReceived(true, { x: 300, y: 350 });
+assert.equal(browser.__boolooLiteState().fileHover, true);
+frame(clock += 7000);
+assert.equal(browser.__boolooLiteState().fileHover, false, 'a stuck file hover times out');
+perchEdgeReceived('taskbar');
+assert.equal(browser.__boolooLiteState().taskbarSit, true);
+frame(clock += 181_000);
+assert.equal(browser.__boolooLiteState().taskbarSit, false, 'a stuck taskbar sit times out');
+perchEdgeReceived('none');
+assert.ok(!browser.__petError, browser.__petError);
+console.log('Flag watchdogs: preview/descend/hover/taskbar timeouts: passed');

@@ -40,10 +40,24 @@ fn handle_menu(app: &AppHandle, id: &str) {
                 let _ = crate::window::open_settings(app, None).await;
             });
         }
-        "reset" => crate::window::center_pet(app),
+        "reset" => reset_pet(app),
         "quit" => app.exit(0),
         _ => {}
     }
+}
+
+/// Tray/menu reset (A23): show the pet, make it clickable again (a dead
+/// frontend may have left it click-through, or vice versa), centre it, and
+/// clear perch state so a stale edge/ground hold cannot drag it straight
+/// back off. This is the manual recovery path when she is lost or stuck.
+pub fn reset_pet(app: &AppHandle) {
+    if let Some(pet) = app.get_webview_window("pet") {
+        let _ = pet.show();
+        let _ = pet.unminimize();
+        let _ = pet.set_ignore_cursor_events(false);
+    }
+    crate::window::center_pet(app);
+    crate::perch::reset_state(app);
 }
 
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
@@ -179,7 +193,7 @@ pub async fn pet_menu_action(app: AppHandle, action: String) -> Result<(), Strin
         // The pet menu's "Remind me…" entry: settings opens at, and focuses, the
         // reminder section so the user can type the line right away.
         "reminders" => crate::window::open_settings(app, Some("reminders".to_string())).await,
-        "reset" => { crate::window::center_pet(&app); Ok(()) },
+        "reset" => { reset_pet(&app); Ok(()) },
         "come" => { crate::perch::karina_come_here(); Ok(()) },
         "sleep" => app.emit_to("pet", "pet-action", "sleep-now").map_err(|e| e.to_string()),
         "hide" => { crate::perch::karina_hide_temp(); Ok(()) },

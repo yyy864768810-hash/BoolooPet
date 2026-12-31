@@ -143,8 +143,18 @@
    * still "moving" after 3 s was interrupted and must not freeze her. */
   let perchMovingSince = 0;
   /** A file drag is hovering over her, waiting to be dropped. */
+  // Inbox copies run in the background in Rust; the confirmation bubble
+  // waits for the karina-inbox-done event. Queue the drops awaiting it.
+  const inboxPending: { paths: string[]; reactions: boolean }[] = [];
   let fileHover = false;
   let fileHoverSaid = false;
+  /** When each stuck-prone flag was last (re)armed; see the frame watchdog. */
+  let fileHoverSince = 0;
+  let previewSince = 0;
+  let descendingSince = 0;
+  let taskbarSitSince = 0;
+  /** Hidden by the menu / a fullscreen foreground app, when Rust says so. */
+  let petHidden = false;
   /** Smoothed lean towards the cursor while perched (logical px). */
   let leanX = 0;
   let leanY = 0;
@@ -184,7 +194,16 @@
     particles: Array<{ x: number; y: number; vx: number; vy: number; size: number; rot: number; vr: number }>;
     spawnCarry: number;
   } | null = null;
-  let weatherStartupTries = 0;
+  /** Startup weather is owed once: pending from boot until it has played,
+   *  however long she stays somewhere weather does not fit. Blocked-by-perch
+   *  never counts against it and nothing but playing clears it. */
+  let startupWeatherPending = false;
+  /** Long-idle weather, likewise pending until it has played once. */
+  let idleWeatherPending = false;
+  let weatherStartInFlight = false;
+  let weatherRetryTimer: number | null = null;
+  let weatherRetryDueAt = 0;
+  let weatherRetryToken = 0;
   /** Bumped whenever a weather moment is cancelled, so a start that was
    * already scheduled (idle knock, startup retry) or is still awaiting the
    * backend cannot resurrect the moment after the fact. */
@@ -290,8 +309,14 @@
     bounds: visibleRect,
     action: activeAction?.kind ?? null,
     weather: weather?.kind ?? null,
+    weatherPending: startupWeatherPending || idleWeatherPending,
     perchEdge,
     perchMoving,
+    previewEdge,
+    descending,
+    fileHover,
+    taskbarSit,
+    speechPriority: speechBusy() ? speechPriority : -1,
     // The care loop: hunger (0 = full, 100 = starving) and what is on screen.
     hunger: needs.hunger,
     care: tray ? 'tray' : eating ? 'eating' : toy ? 'toy' : null,
@@ -432,13 +457,76 @@
     scheduleFrame();
   }
 
-  function say(line: string, duration = 3600, signStyle = false) {
+  /**
+   * Bubble priorities (B19): a Karina message / the reminder sign outranks a
+   * reminder, which outranks a direct interaction, which outranks ambient
+   * chatter. Ambient lines are dropped while anything is showing; lower
+   * lines never overwrite a higher one (a shy or level-up line, spoken at
+   * reminder priority, survives the tap line that follows it); and a bubble
+   * never stacks on the sign — only a message-priority line may replace it.
+   * Returns whether the line was shown, so callers can avoid consuming a
+   * timer or a once-only flag for a line nobody saw.
+   */
+  const SAY_AMBIENT = 0;
+  const SAY_INTERACTION = 1;
+  const SAY_REMINDER = 2;
+  const SAY_MESSAGE = 3;
+  let speechPriority = -1;
+  let speechUntil = 0;
+  function speechBusy(now = performance.now()) {
+    return !speech.hidden && now < speechUntil;
+  }
+  function say(line: string, duration = 3600, signStyle = false, priority = SAY_INTERACTION): boolean {
+    const now = performance.now();
+    if (signVisible() && priority < SAY_MESSAGE) return false;
+    if (speechBusy(now)) {
+      if (priority === SAY_AMBIENT) return false;
+      if (priority < speechPriority) return false;
+    }
+    if (priority >= SAY_MESSAGE) hideSign();
     if (speechTimer !== null) window.clearTimeout(speechTimer);
     speech.classList?.toggle('sign', signStyle);
     speech.classList?.remove('clickable');
     speech.textContent = line;
     speech.hidden = false;
-    speechTimer = window.setTimeout(() => { speech.hidden = true; speechTimer = null; }, duration);
+    speechPriority = priority;
+    speechUntil = now + duration;
+    speechTimer = window.setTimeout(() => {
+      speech.hidden = true; speechTimer = null; speechPriority = -1; speechUntil = 0;
+    }, duration);
+    return true;
+  }
+
+  /**
+   * The unified announce gate (B7): while she is hidden (menu / fullscreen),
+   * being dragged, asleep, or holding up the reminder sign, announcements
+   * defer instead of firing into the void — and deferring must not consume
+   * the timer, the message, or the once-only flag behind them. Descending,
+   * flying and a reminder trip count as busy for the same reason.
+   */
+  function announceBlocked() {
+    return petHidden || (document as unknown as { hidden?: boolean }).hidden === true || dragging || descending ||
+      !!flight || launchPending || reminderRunning || signVisible() ||
+      sleepUntil > performance.now() || groundAct === 'sleep';
+  }
+  /** Gate, plus a higher-priority bubble already showing (B19): a reminder
+   *  defers behind a Karina message instead of being dropped by it. */
+  function announceBlockedFor(priority: number) {
+    return announceBlocked() || (speechBusy() && speechPriority > priority);
+  }
+  /**
+   * Run `announce` once the gate opens, re-checking at fire time rather than
+   * trusting the moment it was queued. Bounded so a stale cheer does not
+   * land minutes later; messages pass a generous bound and are not dropped.
+   */
+  function deferAnnounce(announce: () => void, maxWaitMs = 120_000) {
+    const deadline = Date.now() + maxWaitMs;
+    const attempt = () => {
+      if (!announceBlocked()) { announce(); return; }
+      if (Date.now() >= deadline) return;
+      window.setTimeout(attempt, 2000);
+    };
+    window.setTimeout(attempt, 2000);
   }
 
   // ---------- Karina's own lines ----------
@@ -518,8 +606,10 @@
 
   function showSign(text: string) {
     // Without the element (a trimmed page) the line still has to reach the user.
-    if (!sign) { say(liteT('lite.pet.reminder', { text }), 8000); return; }
+    if (!sign) { say(liteT('lite.pet.reminder', { text }), 8000, false, SAY_MESSAGE); return; }
     speech.hidden = true;
+    speechPriority = -1;
+    speechUntil = 0;
     sign.textContent = liteT('lite.pet.reminder', { text });
     sign.hidden = false;
     if (signTimer !== null) window.clearTimeout(signTimer);
@@ -586,14 +676,20 @@
 
   function announceUpdate(state: UpdateState) {
     if (state.status === announcedUpdate) return;
-    announcedUpdate = state.status;
     const version = state.version ?? '';
-    if (state.status === 'available' && version) {
-      const key = state.autoDownload ? 'update.available' : 'update.availableManual';
-      say(liteT(key, { v: version }), 5200);
-    } else if (state.status === 'downloaded' && version) {
-      say(liteT('update.downloadedNotice', { v: version }), 5200);
+    const line = state.status === 'available' && version
+      ? liteT(state.autoDownload ? 'update.available' : 'update.availableManual', { v: version })
+      : state.status === 'downloaded' && version
+        ? liteT('update.downloadedNotice', { v: version }) : null;
+    if (!line) { announcedUpdate = state.status; return; }
+    // Behind the gate the notice waits and the status stays unconsumed, so
+    // a later snapshot (or the deferred retry) can still announce it.
+    if (announceBlockedFor(SAY_REMINDER)) {
+      deferAnnounce(() => announceUpdate(state), 10 * 60_000);
+      return;
     }
+    announcedUpdate = state.status;
+    say(line, 5200, false, SAY_REMINDER);
   }
 
   async function checkForUpdates() {
@@ -637,7 +733,7 @@
     const kind = name as PetAction;
     activity();
     clickUntil = 0;
-    speech.hidden = true;
+    if (!speechBusy() || speechPriority < SAY_REMINDER) speech.hidden = true;
     startAction(kind, performance.now());
   }
 
@@ -751,7 +847,7 @@
       // bubble: saying "stand up" to someone holding the pet reads as a bug.
       if (!arrived) return;
       clickUntil = performance.now() + 1100;
-      say(liteT('lite.pet.standReminder'), 6500);
+      say(liteT('lite.pet.standReminder'), 6500, false, SAY_REMINDER);
       bumpDaily('stand', true);
       bumpAchievement('healths');
       settleAchievements();
@@ -778,7 +874,8 @@
 
   function checkStandReminder() {
     if (!config || config.standReminderEnabled === false || !nextReminderAt || Date.now() < nextReminderAt) return;
-    if (pressed || dragging || reminderRunning) return;
+    // Behind the gate the timer stays due; it is not consumed unseen.
+    if (pressed || announceBlockedFor(SAY_REMINDER)) return;
     const minutes = Math.max(1, Math.min(240, Number(config.standReminderMinutes) || 5));
     nextReminderAt = Date.now() + minutes * 60_000;
     void runStandReminder();
@@ -789,13 +886,17 @@
     const now = Date.now();
     if (now < nextHourAt) return;
     const overdue = now - nextHourAt;
+    // Hidden / fullscreen / dragging / asleep / sign up: defer without
+    // consuming the hour (activity() would wake her). Only a chime that
+    // stayed blocked past its grace minute is dropped as missed.
+    if ((pressed || announceBlockedFor(SAY_REMINDER)) && overdue <= 60_000) return;
     nextHourAt = litePetNextLocalHour(now);
-    if (overdue > 60_000 || pressed || dragging || reminderRunning) return;
+    if (overdue > 60_000 || pressed || announceBlockedFor(SAY_REMINDER)) return;
     activity();
     clickUntil = performance.now() + 650;
     const hour = new Date(now).getHours();
     const karina = karinaLine(0.35, KARINA_HOUR_LINES)?.replace('{h}', String(hour));
-    say(karina ?? liteT('lite.pet.hourlyChime', { h: hour }), 3200);
+    say(karina ?? liteT('lite.pet.hourlyChime', { h: hour }), 3200, false, SAY_REMINDER);
   }
 
   /**
@@ -806,8 +907,13 @@
    * reminder.
    */
   function checkSleepNudge() {
-    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
-        tray || toy || eating) return;
+    if (!config || pressed || tray || toy || eating) return;
+    // The gate covers already-asleep (never wake her to tell her to sleep),
+    // hidden, dragging and the sign; a weather line still showing is not
+    // overridden either. Deferring consumes nothing: the half-hour stamp
+    // is only taken once the nudge actually plays.
+    if (announceBlockedFor(SAY_REMINDER)) return;
+    if (weather && speechBusy()) return;
     const now = new Date();
     const minutes = now.getHours() * 60 + now.getMinutes();
     if (minutes < 23 * 60 + 30 && minutes >= 60) return;
@@ -817,7 +923,7 @@
     clickUntil = performance.now() + 900;
     playAction('yawn');
     // After the action, because starting one clears whatever bubble was up.
-    say('都这个点了……我先打个哈欠，你也准备睡吧，晚安要说到做到哦。', 6000);
+    say('都这个点了……我先打个哈欠，你也准备睡吧，晚安要说到做到哦。', 6000, false, SAY_REMINDER);
   }
 
   const KARINA_HUM_LINES = [
@@ -834,12 +940,12 @@
   function checkHum() {
     const now = performance.now();
     if (now < nextHumAt) return;
-    nextHumAt = now + 60 * 60_000;
     const hour = new Date().getHours();
-    if (hour < 8 || hour >= 23) return;
-    if (!config || pressed || dragging || reminderRunning || flight || tray || toy || eating) return;
-    if (!speech.hidden || signVisible()) return;
-    say(KARINA_HUM_LINES[Math.floor(Math.random() * KARINA_HUM_LINES.length)], 4200);
+    if (hour < 8 || hour >= 23) { nextHumAt = now + 60 * 60_000; return; }
+    if (!config || pressed || tray || toy || eating) return;
+    if (announceBlocked() || speechBusy(now)) return;
+    nextHumAt = now + 60 * 60_000;
+    say(KARINA_HUM_LINES[Math.floor(Math.random() * KARINA_HUM_LINES.length)], 4200, false, SAY_AMBIENT);
   }
 
   /**
@@ -851,9 +957,10 @@
   async function pollKarinaMessages() {
     const now = Date.now();
     if (now < nextKarinaPollAt) return;
-    // Dragging / descending outranks bubbles; the file is consumed on read,
-    // so simply do not read it yet.
-    if (dragging || descending) { nextKarinaPollAt = now + 3000; return; }
+    // The announce gate outranks bubbles; the file is consumed on read, so
+    // simply do not read it yet — hidden, dragging, asleep or sign-showing
+    // must not eat a message nobody saw.
+    if (announceBlocked()) { nextKarinaPollAt = now + 3000; return; }
     nextKarinaPollAt = now + 20_000;
     let messages: KarinaMessage[] = [];
     try {
@@ -868,6 +975,13 @@
     fresh.forEach((message, index) => {
       seenKarinaIds.add(String(message.id ?? message.text));
       const announce = () => {
+        // Queued messages re-check the gate at fire time: one that came due
+        // during a drag / sleep / sign waits its turn instead of overriding
+        // the sign or being dropped.
+        if (announceBlocked()) {
+          window.setTimeout(announce, 3000);
+          return;
+        }
         activity();
         clickUntil = performance.now() + 900;
         if (message.outfit) {
@@ -875,7 +989,12 @@
           void window.api.setConfig({ outfit: outfitName }).catch(() => {});
         }
         if (message.cheer) showHearts(true);
-        const speak = () => say(String(message.text), 6500, message.sign === true);
+        const speak = () => {
+          // The peek crawl takes a moment; if a drag (or sleep, or the
+          // sign) started meanwhile, the line waits rather than fighting it.
+          if (announceBlocked()) { window.setTimeout(speak, 3000); return; }
+          say(String(message.text), 6500, message.sign === true, SAY_MESSAGE);
+        };
         if (message.peek) {
           // Crawl to the bottom edge and peek over it first, then speak.
           cancelWeather();
@@ -913,17 +1032,24 @@
   }
 
   /**
-   * End any weather moment right now and keep it ended: the cloud and its
-   * particles go, the outfit pose goes with them, and pending starts are
-   * invalidated. Dragging her (above all to an edge to snap-perch), a peek
-   * announcement, a descent and sleep all outrank the weather; it may only
-   * come back through its normal startup / long-idle triggers.
+   * End a weather moment that is actually playing (or still starting):
+   * the cloud and its particles go, the outfit pose goes with them, and
+   * the in-flight start is invalidated by the epoch bump. Dragging her
+   * (above all to an edge to snap-perch), a peek announcement, a descent
+   * and sleep all outrank a playing moment.
+   *
+   * With nothing playing this is a no-op and the epoch does NOT move:
+   * a pending startup / long-idle moment is owed until it has played
+   * once, and a stray cancel (a drag before it ever started, arriving
+   * on an edge) must not kill it. It waits for a playable position.
    */
   function cancelWeather() {
+    if (!weather && !weatherStartInFlight) return;
     weatherEpoch++;
     weather = null;
     setWeatherHold(false);
     wctx?.clearRect(0, 0, 300, 300);
+    schedulePendingWeather();
   }
 
   /**
@@ -957,28 +1083,43 @@
       || groundAct === 'sit' || groundAct === 'sleep';
   }
 
+  /** Re-check a pending startup / idle moment shortly; one timer at a time. */
+  function schedulePendingWeather(delay = 5000) {
+    if (!startupWeatherPending && !idleWeatherPending) return;
+    const dueAt = performance.now() + delay;
+    // One timer at a time, but a sooner re-check (she just landed
+    // somewhere weather fits) replaces a later one.
+    if (weatherRetryTimer !== null && weatherRetryDueAt <= dueAt &&
+        weatherRetryDueAt > performance.now()) return;
+    if (weatherRetryTimer !== null) window.clearTimeout(weatherRetryTimer);
+    const token = ++weatherRetryToken;
+    weatherRetryDueAt = dueAt;
+    weatherRetryTimer = window.setTimeout(() => {
+      if (token !== weatherRetryToken) return;
+      weatherRetryTimer = null;
+      if (startupWeatherPending) void startWeather('startup');
+      else if (idleWeatherPending) void startWeather('idle');
+    }, delay);
+  }
+
   /**
-   * Start a weather moment if she is free to enjoy it. `startup` retries a
-   * few times while she settles; the idle trigger just tries once.
+   * Start a weather moment if she is free to enjoy it. Both triggers are
+   * owed once: blocked by a perch (or a drag, a meal, sleep, hiding) the
+   * moment stays pending and retries until she is somewhere it fits —
+   * blocked attempts never count against it — then plays exactly once.
    */
   async function startWeather(source: 'startup' | 'idle') {
-    const epoch = weatherEpoch;
-    if (weather) return;
-    // The startup moment is owed once, so it retries on its slow cadence
-    // while she is busy or somewhere weather does not fit; the idle
-    // trigger simply skips — never queued to fire the moment she perches.
-    const retryStartup = () => {
-      if (source === 'startup' && weatherStartupTries++ < 5) {
-        window.setTimeout(() => {
-          if (epoch === weatherEpoch) void startWeather('startup');
-        }, 20_000);
-      }
-    };
-    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
-        tray || toy || eating || weatherBlockedByPerch()) {
-      retryStartup();
+    if (source === 'startup') startupWeatherPending = true;
+    else idleWeatherPending = true;
+    if (weather || weatherStartInFlight) { schedulePendingWeather(); return; }
+    if (!config || pressed || dragging || descending || reminderRunning || flight || launchPending ||
+        tray || toy || eating || petHidden || (document as unknown as { hidden?: boolean }).hidden === true ||
+        sleepUntil > performance.now() || weatherBlockedByPerch()) {
+      schedulePendingWeather();
       return;
     }
+    const epoch = weatherEpoch;
+    weatherStartInFlight = true;
     let kind: WeatherKind = 'cloudy';
     let temp: number | null = null;
     try {
@@ -990,27 +1131,45 @@
     } catch (error) {
       // An older backend without the command: a passing cloud still works.
       console.error('[lite-app] karina weather:', error);
+    } finally {
+      weatherStartInFlight = false;
     }
     if (epoch !== weatherEpoch || weather || pressed || dragging || descending || reminderRunning || flight ||
-        weatherBlockedByPerch()) {
-      retryStartup();
+        petHidden || (document as unknown as { hidden?: boolean }).hidden === true || weatherBlockedByPerch()) {
+      // Cancelled or blocked while the backend answered: still owed.
+      schedulePendingWeather();
       return;
     }
+    if (source === 'startup') startupWeatherPending = false;
+    else idleWeatherPending = false;
     const now = performance.now();
     weather = {
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
       lastAt: now, particles: [], spawnCarry: 0,
     };
     setWeatherHold(true);
-    if (liteCurrentLocale() === 'zh' && speech.hidden && !signVisible()) {
+    if (liteCurrentLocale() === 'zh' && !speechBusy(now) && !signVisible()) {
       const line = WEATHER_LINES[kind];
-      say(temp !== null ? `${line}（现在 ${Math.round(temp)}°C）` : line, 6000);
+      say(temp !== null ? `${line}（现在 ${Math.round(temp)}°C）` : line, 6000, false, SAY_AMBIENT);
     }
     scheduleFrame();
   }
 
   /** Draw the cloud and its weather over her head; ends the moment on time. */
   function drawWeather(now: number) {
+    // Expiry first, before every early return: a moment that ran out
+    // while she was dragged / previewing / descending (or with no overlay
+    // canvas at all) must still end and release the Rust hold, never
+    // strand her frozen in place.
+    if (weather && now >= weather.until) {
+      weather = null;
+      setWeatherHold(false);
+      // A moment that played to the end satisfies both owed triggers.
+      startupWeatherPending = false;
+      idleWeatherPending = false;
+      wctx?.clearRect(0, 0, 300, 300);
+      return;
+    }
     if (!wctx) return;
     wctx.clearRect(0, 0, 300, 300);
     if (!weather || dragging || previewEdge || descending) return;
@@ -1019,13 +1178,6 @@
     // is exempt — the cloud may trail her to a top edge or ground, and
     // arriving at a side/bottom edge cancels in the perch handler.
     if (!perchMoving && weatherBlockedByPerch()) { cancelWeather(); return; }
-    if (now >= weather.until) {
-      // Finished naturally: release the hold so she crawls over to the
-      // current window right away if a follow came due during the moment.
-      weather = null;
-      setWeatherHold(false);
-      return;
-    }
     const kind = weather.kind;
     const elapsed = (now - weather.startedAt) / 1000;
     const remain = (weather.until - now) / 1000;
@@ -1249,8 +1401,8 @@
    * is busy talking, the badge waits for the bubble to clear.
    */
   function announceAchievement(line: string) {
-    if (speech.hidden && !signVisible()) {
-      say(line, 5600);
+    if (!speechBusy() && !announceBlocked()) {
+      say(line, 5600, false, SAY_REMINDER);
       return;
     }
     achievementQueue.push(line);
@@ -1258,17 +1410,17 @@
     const flush = () => {
       achievementQueueTimer = null;
       if (!achievementQueue.length) return;
-      if (!speech.hidden || signVisible()) {
+      if (speechBusy() || announceBlocked()) {
         achievementQueueTimer = window.setTimeout(flush, 1400);
         return;
       }
-      say(achievementQueue.shift() as string, 5200);
+      say(achievementQueue.shift() as string, 5200, false, SAY_REMINDER);
       if (achievementQueue.length) achievementQueueTimer = window.setTimeout(flush, 1600);
     };
     achievementQueueTimer = window.setTimeout(flush, 1400);
   }
 
-  function settleAchievements(initial = false): string[] {
+  function settleAchievements(initial = false, quiet = false): string[] {
     if (!config) return [];
     const fresh = achievementFresh(config, achievementNow(), achievements);
     if (!fresh.length) return [];
@@ -1279,7 +1431,7 @@
       window.setTimeout(() => {
         if (config) announceAchievement(liteT('lite.achievements.caughtUp', { n: fresh.length }));
       }, 3200);
-    } else {
+    } else if (!quiet) {
       showHearts();
       announceAchievement(fresh.length === 1
         ? liteT('lite.achievements.unlocked', { name: liteT(fresh[0].nameKey) })
@@ -1317,7 +1469,7 @@
    * pays extra and says so; crossing a level is the only other thing worth a
    * bubble, and everything else is just the small floating chip.
    */
-  function awardAffinity(reason: keyof typeof AFFINITY_GAINS | 'firstHello', amount?: number) {
+  function awardAffinity(reason: keyof typeof AFFINITY_GAINS | 'firstHello', amount?: number, quiet = false) {
     if (!config) return 0;
     const today = liteDayKey();
     const earned = (Number(config.dailyStats?.[today]?.affinity) || 0) +
@@ -1335,34 +1487,35 @@
     const landed = affinityTotal - before;
     if (landed <= 0) return 0;
 
-    showAffinityChip(landed);
+    if (!quiet) showAffinityChip(landed);
     const levelBefore = affinityLevel(before);
     const levelAfter = affinityLevel(affinityTotal);
-    if (reason === 'firstHello') {
+    if (reason === 'firstHello' && !quiet) {
       affinitySpokeAt = performance.now();
       say(liteT('affinity.gained', {
         n: landed, value: affinityTotal, level: affinityLevelName(levelAfter),
-      }), 4200);
+      }), 4200, false, SAY_REMINDER);
     }
-    if (levelAfter > levelBefore) {
+    if (levelAfter > levelBefore && !quiet) {
       showHearts();
       const maxed = affinityTotal >= AFFINITY_MAX;
       affinitySpokeAt = performance.now();
       say(maxed
         ? liteT('affinity.maxed')
-        : liteT('affinity.levelUp', { level: levelAfter + 1, name: affinityLevelName(levelAfter) }), 6000);
+        : liteT('affinity.levelUp', { level: levelAfter + 1, name: affinityLevelName(levelAfter) }),
+        6000, false, SAY_REMINDER);
     }
     statsFlushAt = statsFlushAt ? Math.min(statsFlushAt, performance.now() + STATS_FLUSH_MS) : performance.now() + STATS_FLUSH_MS;
     return landed;
   }
 
   /** The first interaction of the day is worth a hello. */
-  function greetIfFirstToday() {
+  function greetIfFirstToday(quiet = false) {
     if (!config) return;
     const today = liteDayKey();
     if ((config.statsDays ?? []).includes(today) || daysToAdd.has(today)) return;
     markActiveDay();
-    awardAffinity('firstHello');
+    awardAffinity('firstHello', undefined, quiet);
   }
 
   /** Remember that the pet was used today (drives "陪伴天数" and the hello bonus). */
@@ -1577,11 +1730,11 @@
   /** The pet mentions being hungry at most once every 25 minutes. */
   function checkHunger() {
     if (!config || !needsSeeded || !careIsHungry(needs.hunger)) return;
-    if (pressed || dragging || reminderRunning || eating || toy || tray || signVisible()) return;
+    if (pressed || eating || toy || tray || announceBlocked()) return;
     const now = Date.now();
     if (now - lastHungryAt < CARE_HUNGRY_GAP_MS) return;
-    lastHungryAt = now;
-    say(liteT(careHungerLevel(needs.hunger) === 'starving' ? 'lite.care.starving' : 'lite.care.hungry'), 3600);
+    if (say(liteT(careHungerLevel(needs.hunger) === 'starving' ? 'lite.care.starving' : 'lite.care.hungry'),
+      3600, false, SAY_AMBIENT)) lastHungryAt = now;
   }
 
   /**
@@ -1665,8 +1818,9 @@
   function checkHealthPlan() {
     if (!config) return;
     // A reminder is not worth interrupting a drag or another announcement for;
-    // the timer stays armed and fires on the next tick instead.
-    if (pressed || dragging || reminderRunning) return;
+    // behind the gate the timer stays due and fires on a later tick instead
+    // of being consumed unseen.
+    if (pressed || announceBlockedFor(SAY_REMINDER)) return;
     const now = Date.now();
     if (config.eyeRestEnabled === true && nextEyeRestAt && now >= nextEyeRestAt) {
       nextEyeRestAt = now + litePetClampMinutes(config.eyeRestMinutes, 20) * 60_000;
@@ -1683,7 +1837,7 @@
     clickUntil = performance.now() + 700;
     playAction('stretch');
     // After the action: starting one clears whatever bubble was on screen.
-    say(liteT('lite.pet.eyeRest'), 6000);
+    say(liteT('lite.pet.eyeRest'), 6000, false, SAY_REMINDER);
     bumpDaily('eye', true);
     bumpAchievement('healths');
     settleAchievements();
@@ -1692,7 +1846,7 @@
   function announceWater() {
     activity();
     clickUntil = performance.now() + 900;
-    say(liteT('lite.pet.water'), 6000);
+    say(liteT('lite.pet.water'), 6000, false, SAY_REMINDER);
     bumpDaily('water', true);
     bumpAchievement('healths');
     settleAchievements();
@@ -1720,7 +1874,8 @@
     // Only the newest due reminder is announced; older ones in the same batch
     // would just queue up behind it.
     const next = due[due.length - 1];
-    const free = !pressed && !dragging && !reminderRunning;
+    const free = !pressed && !announceBlocked() &&
+      !(speechBusy() && speechPriority >= SAY_MESSAGE);
     const drop = new Set(stale.map(item => item.id));
     if (next && free) drop.add(next.id);
     if (drop.size) {
@@ -1760,23 +1915,23 @@
     hotPolls = load.cpu !== null && load.cpu >= HOT_CPU ? hotPolls + 1 : 0;
     if (hotPolls >= 2) {
       showMood('💦', now + LOAD_POLL_MS * 2);
-      if (now - lastTiredAt > 5 * 60_000) {
+      if (now - lastTiredAt > 5 * 60_000 && !announceBlocked() &&
+          say(liteT('lite.pet.tired'), 3200, false, SAY_AMBIENT)) {
         lastTiredAt = now;
-        say(liteT('lite.pet.tired'), 3200);
       }
     }
     if (isLowBattery()) {
       showMood('🪫', now + LOAD_POLL_MS * 3);
-      if (!lowBatteryAnnounced) {
+      if (!lowBatteryAnnounced && !announceBlocked() &&
+          say(liteT('lite.pet.lowBattery'), 4000, false, SAY_AMBIENT)) {
         lowBatteryAnnounced = true;
-        say(liteT('lite.pet.lowBattery'), 4000);
       }
     }
     if (load.batteryPercent === null) return;
     if (wasCharging === false && load.charging) {
       lowBatteryAnnounced = false;
       showMood('⚡', now + LOAD_POLL_MS * 2);
-      say(liteT('lite.pet.pluggedIn'), 3200);
+      if (!announceBlocked()) say(liteT('lite.pet.pluggedIn'), 3200, false, SAY_AMBIENT);
     }
     wasCharging = load.charging;
   }
@@ -2209,20 +2364,32 @@
       // walks and sleeps normally instead of freezing on a missing clip.
       const definition = pack.entry.manifest;
       // Draped over a window edge (perch.rs chose it): the perch pose wins
-      // over idle/sleep/click, but never over being carried, thrown, fed,
-      // played with, or a care action. Crawling to a new edge walks.
-      const shy = now < shyUntil && !action && state !== 'held' && state !== 'thrown'
+      // over idle/sleep/click. Crawling to a new edge walks.
+      //
+      // Anchor rule (B6): on a side/bottom edge, the taskbar seat, or a
+      // ground sit, the pose is pinned by its edge anchor while every
+      // standing pose (wave/yawn/stretch/scratch, file-hover reach, tray,
+      // toy pounce, eating) is pinned by her feet — swapping between them
+      // teleported her across the frame. So while anchored, those
+      // reactions keep the perch/seat pose and read through squash,
+      // rotation, hearts and the bubble only. A top perch and plain
+      // ground keep the old behaviour: their anchors already agree.
+      const anchoredPerch = perchEdge === 'left' || perchEdge === 'right' ||
+        perchEdge === 'bottom' || taskbarSit || groundAct === 'sit';
+      const shy = now < shyUntil && state !== 'held' && state !== 'thrown'
         && !!litePackAnimation(definition, 'perch-bottom');
       const perchName = shy ? 'perch-bottom'
         : previewEdge && dragging
         ? litePackPerchAnimation(definition, previewEdge)
-        : perchEdge && !action && !eating && !tray && !toy && !reminderRunning
+        : perchEdge && !reminderRunning
         && state !== 'held' && state !== 'thrown' && !perchMoving && !descending && !groundAct
+        && (anchoredPerch || (!action && !eating && !tray && !toy))
         ? litePackPerchAnimation(definition, perchEdge) : null;
       perchSleepy = !!perchName && lateNightSleepiness() > 0.3;
       // Carried / airborne outranks a care action the pack may also declare:
       // a wave that started a frame before the grab must not hide the held pose.
-      // A file hovering over her gets the reaching (click) pose.
+      // A file hovering over her gets the reaching (click) pose — unless she
+      // is anchored, where the perch pose stays and the bubble does the work.
       // A weather moment dresses her for it (umbrella / scarf / startled)
       // under her little cloud, but the snap-preview and perch poses
       // outrank the outfit: draped on a frame she stays draped.
@@ -2232,15 +2399,16 @@
       const wanted = previewEdge && dragging && perchName ? perchName
         : descending ? (litePackAnimation(definition, 'landing') ? 'landing' : 'outfit-umbrella-idle')
         : state === 'held' || state === 'thrown' ? litePackStateName(state)
+        : anchoredPerch && perchName ? perchName
+        : taskbarSit || groundAct === 'sit' ? 'sleep'
         : groundAct === 'walk' ? 'walk'
-        : groundAct === 'sit' || groundAct === 'sleep' ? 'sleep'
+        : groundAct === 'sleep' ? 'sleep'
         : groundAct === 'stretch' ? 'click'
         : perchMoving ? 'walk'
         : fileHover && !action && !eating ? 'click'
         : perchName ? perchName
         : weatherPose && litePackAnimation(definition, weatherPose) ? weatherPose
-        : (taskbarSit && !action && !eating && !tray && !toy ? 'sleep'
-        : action ? action.kind : litePackStateName(state));
+        : action ? action.kind : litePackStateName(state);
       // An outfit swaps in its own variant of the pose when the pack
       // declares one (`outfit-scarf-perch-top`, `outfit-scarf-idle`, …);
       // poses without a variant keep the normal art.
@@ -2284,7 +2452,7 @@
           // breathe around it: a slow rise/fall, a tail-wag sway, a lean
           // towards the cursor, and a squash when patted. The side pose is
           // drawn peeking from the left; the right edge mirrors it.
-          const mirrored = !shy && perchEdge === 'right';
+          const mirrored = !shy && (previewEdge && dragging ? previewEdge : perchEdge) === 'right';
           const anchor = litePackPerchAnchor(definition, perchName, false);
           // Shy: sunk behind the frame, clipped so only her ears show.
           const anchorTargetY = shy ? 255 : 210;
@@ -2320,6 +2488,22 @@
           if (now < knockUntil) {
             rotation += 0.018 * Math.sin(now / 42);
           }
+          if (action) {
+            // Anchored reaction (B6): the wave/yawn/stretch/scratch plays
+            // as squash and sway around the edge anchor, never a pose swap.
+            const progress = Math.max(0, Math.min(1, (now - action.started) / action.duration));
+            const pulse = Math.sin(Math.PI * progress);
+            if (action.kind === 'wave') rotation += 0.05 * Math.sin(progress * Math.PI * 4) * pulse;
+            else if (action.kind === 'stretch') { scaleY += 0.05 * pulse; scaleX -= 0.02 * pulse; }
+            else if (action.kind === 'yawn') { scaleY -= 0.04 * pulse; rotation += 0.02 * pulse; }
+            else if (action.kind === 'scratch') rotation += 0.03 * Math.sin(now / 60) * pulse;
+            else { scaleX += 0.02 * pulse; scaleY -= 0.025 * pulse; }
+          }
+          if (fileHover || tray || toy || eating) {
+            // Reaching for a file / treat / wand while draped: lean in.
+            rotation += 0.025 * Math.sin(now / 300);
+            scaleY += 0.015 * Math.sin(now / 300);
+          }
           if (weather?.kind === 'wind') {
             rotation += 0.03 * Math.sin(now / 380);
           }
@@ -2338,7 +2522,26 @@
           // swinging: a gentle sway around the seat.
           y = groundAct === 'sit' ? 293 - height : 210 - height * 735 / 768;
           ctx.translate(150, 210);
-          ctx.rotate(0.022 * Math.sin(now / 640));
+          let seatRotation = 0.022 * Math.sin(now / 640);
+          let seatScaleX = 1;
+          let seatScaleY = 1;
+          if (action) {
+            const progress = Math.max(0, Math.min(1, (now - action.started) / action.duration));
+            const pulse = Math.sin(Math.PI * progress);
+            seatRotation += action.kind === 'wave'
+              ? 0.05 * Math.sin(progress * Math.PI * 4) * pulse
+              : 0.03 * Math.sin(now / 60) * pulse;
+            seatScaleX += 0.03 * pulse;
+            seatScaleY -= 0.04 * pulse;
+          }
+          if (fileHover || tray || toy || eating) seatRotation += 0.025 * Math.sin(now / 300);
+          if (clickUntil > now) {
+            const pat = Math.sin(Math.PI * Math.min(1, (clickUntil - now) / 580));
+            seatScaleX += 0.035 * pat;
+            seatScaleY -= 0.045 * pat;
+          }
+          ctx.rotate(seatRotation);
+          ctx.scale(seatScaleX, seatScaleY);
           ctx.translate(-150, -210);
           if (facing > 0) {
             ctx.translate(300, 0); ctx.scale(-1, 1);
@@ -2475,6 +2678,15 @@
       // 3 s lost its arrival event — settle into the perch/idle pose
       // instead of walking in place at the edge forever.
       if (perchMoving && now - perchMovingSince > 3000) perchMoving = 0;
+      // Flag watchdog (B5): every pose flag Rust arms has a matching
+      // disarm event, and a lost one must not pin her in that pose
+      // forever. Timeouts are generous against the real durations
+      // (descent ~150 px/s, taskbar sit 60-120 s, hover events repeat
+      // while a file is held over her, preview only lives in a drag).
+      if (previewEdge && (!dragging || now - previewSince > 15_000)) previewEdge = null;
+      if (descending && now - descendingSince > 20_000) descending = false;
+      if (fileHover && now - fileHoverSince > 6000) { fileHover = false; fileHoverSaid = false; }
+      if (taskbarSit && now - taskbarSitSince > 180_000) taskbarSit = false;
       checkLongPress(now);
       checkCare(now);
       update(now);
@@ -2558,7 +2770,11 @@
   window.api.onFileDrop(({ paths, position }) => {
     fileHover = false;
     fileHoverSaid = false;
-    if (config?.fileDropReactions === false || !Array.isArray(paths) || paths.length === 0 ||
+    // Two separate switches: fileDropReactions is bubble/reaction only,
+    // fileDropInboxEnabled is the transfer only. Either alone still works.
+    const reactions = config?.fileDropReactions !== false;
+    const inbox = config?.fileDropInboxEnabled !== false;
+    if ((!reactions && !inbox) || !Array.isArray(paths) || paths.length === 0 ||
         !position || !Number.isFinite(position.x) || !Number.isFinite(position.y)) return;
     const scale = window.devicePixelRatio || 1;
     if (!hit(position.x / scale, position.y / scale)) return;
@@ -2566,34 +2782,49 @@
     clickUntil = performance.now() + 1100;
     // Ask before marking: the hello bonus means "today has not been seen yet",
     // and marking the day first would answer that question itself.
-    greetIfFirstToday();
+    greetIfFirstToday(!reactions);
     markActiveDay();
-    awardAffinity('fileDrop');
-    say(liteFileReaction(paths));
+    awardAffinity('fileDrop', undefined, !reactions);
+    if (reactions) say(liteFileReaction(paths));
     bumpAchievement('fileDrops');
-    settleAchievements();
+    settleAchievements(false, !reactions);
+    if (!inbox) return;
     // The drop is also a hand-off: Rust copies the files into Karina's inbox
-    // folder on the desktop, and the bubble confirms once they are in. The
-    // reaction line gets a moment first so both can be read.
+    // folder on the desktop, in a background thread so a big drop never
+    // freezes her. The confirmation bubble waits for the karina-inbox-done
+    // event (or the call itself when it completes inline), and the reaction
+    // line gets a moment first so both can be read. With reactions off the
+    // transfer is silent.
+    inboxPending.push({ paths, reactions });
     void (async () => {
       try {
         const result = await window.api.karinaInboxDrop?.(paths);
-        if (!result) return;
-        window.setTimeout(() => {
-          if (result.copied > 0) {
-            const flavour = karinaFileLine(result.names ?? paths);
-            say(flavour
-              ? `${flavour}（${result.copied} 个文件已转交 Karina 📩）`
-              : `收到啦，${result.copied} 个文件已经转交给 Karina 📩`, 4200);
-          } else {
-            say('这个我收不了……文件夹或者太大的文件不行哦。', 4200);
-          }
-        }, 1400);
+        if (result && !result.pending) confirmInbox(result);
       } catch (error) {
+        inboxPending.shift();
         console.error('[lite-app] karina inbox:', error);
       }
     })();
   });
+  const confirmInbox = (result: { copied: number; names?: string[] }) => {
+    const drop = inboxPending.shift();
+    if (!drop?.reactions) return;
+    window.setTimeout(() => {
+      const confirm = () => {
+        if (result.copied > 0) {
+          const flavour = karinaFileLine(result.names ?? drop.paths);
+          say(flavour
+            ? `${flavour}（${result.copied} 个文件已转交 Karina 📩）`
+            : `收到啦，${result.copied} 个文件已经转交给 Karina 📩`, 4200);
+        } else {
+          say('这个我收不了……文件夹或者太大的文件不行哦。', 4200);
+        }
+      };
+      if (announceBlocked()) deferAnnounce(confirm);
+      else confirm();
+    }, 1400);
+  };
+  window.api.onKarinaInboxDone?.(confirmInbox);
   window.api.onPetAction((name) => {
     if (name === 'sleep-now') {
       cancelWeather();
@@ -2605,8 +2836,20 @@
     }
     playAction(name);
   });
+  // Hidden (menu / fullscreen foreground) reaches the gate two ways: the
+  // document visibility, and explicit perch-edge payloads if Rust sends
+  // them. Either way announcements defer instead of firing unseen.
+  document.addEventListener?.('visibilitychange', () => {
+    petHidden = (document as unknown as { hidden?: boolean }).hidden === true;
+    if (!petHidden) schedulePendingWeather(1000);
+  });
   window.api.onPerchEdge?.((edge) => {
-    if (edge.startsWith('moving:')) {
+    if (edge === 'hidden' || edge === 'fullscreen') {
+      petHidden = true;
+    } else if (edge === 'visible') {
+      petHidden = false;
+      schedulePendingWeather(1000);
+    } else if (edge.startsWith('moving:')) {
       perchMoving = edge.endsWith('left') ? -1 : 1;
       perchMovingSince = performance.now();
       facing = perchMoving;
@@ -2615,20 +2858,28 @@
       const name = edge.slice('preview:'.length);
       previewEdge = name === 'top' || name === 'bottom' || name === 'left' || name === 'right'
         ? name : null;
+      if (previewEdge) previewSince = performance.now();
     } else if (edge === 'descend' || edge === 'hop') {
       cancelWeather();
       descending = true;
+      descendingSince = performance.now();
       groundAct = null;
       perchEdge = null;
       previewEdge = null;
+      taskbarSit = false;
       shadowFraction = -1;
     } else if (edge === 'landed') {
       descending = false;
       groundAct = 'idle';
       landSquashUntil = performance.now() + 420;
+      schedulePendingWeather(1500);
       if (Math.random() < 0.3) {
         const lines = ['落地成功！', '飘下来啦，站稳了。', '伞收好，我到啦。'];
-        window.setTimeout(() => say(lines[Math.floor(Math.random() * lines.length)], 2600), 350);
+        window.setTimeout(() => {
+          if (!announceBlocked()) {
+            say(lines[Math.floor(Math.random() * lines.length)], 2600, false, SAY_AMBIENT);
+          }
+        }, 350);
       }
     } else if (edge.startsWith('ground:')) {
       const [, act, dir] = edge.split(':');
@@ -2642,6 +2893,7 @@
       perchMoving = 0;
       if (dir === 'left' || dir === 'right') facing = dir === 'left' ? -1 : 1;
       if (act === 'stretch') playAction('stretch');
+      if (act === 'idle' || act === 'walk' || act === 'stretch') schedulePendingWeather(1500);
     } else {
       // Arriving on a side/bottom edge (or the taskbar seat) ends any
       // weather moment at once: draped there, the outfit pose and cloud
@@ -2655,8 +2907,11 @@
       groundAct = null;
       previewEdge = null;
       taskbarSit = edge === 'taskbar';
+      if (taskbarSit) taskbarSitSince = performance.now();
       perchEdge = edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right'
         ? edge : null;
+      // Back somewhere weather fits: a pending moment may play now.
+      if (edge === 'top' || edge === 'none') schedulePendingWeather(1500);
     }
     scheduleFrame();
   });
@@ -2665,56 +2920,85 @@
     scheduleFrame();
   });
   window.api.onFileDragHover?.((hovering, position) => {
+    // The hover pose/bubble is the reaction switch; with it off a held
+    // file is not reacted to at all (the transfer switch is separate).
+    if (config?.fileDropReactions === false) {
+      fileHover = false;
+      fileHoverSaid = false;
+      return;
+    }
     let over = hovering;
     if (hovering && position && Number.isFinite(position.x)) {
       const scale = window.devicePixelRatio || 1;
       over = hit(position.x / scale, position.y / scale);
     }
+    if (over) fileHoverSince = performance.now();
     if (over && !fileHover && !fileHoverSaid) {
       fileHoverSaid = true;
-      say('放这儿，我转交给 Karina 📩', 3000);
+      say(config?.fileDropInboxEnabled === false
+        ? '放这儿，我陪你看看 📩'
+        : '放这儿，我转交给 Karina 📩', 3000);
     }
     if (!hovering) fileHoverSaid = false;
     fileHover = over;
     scheduleFrame();
   });
   window.api.onTypingCheer?.(() => {
-    if (!config || pressed || dragging || reminderRunning || flight || tray || toy || eating) return;
+    if (!config || config.typingCheerEnabled === false || pressed || tray || toy || eating) return;
     if (liteCurrentLocale() !== 'zh') return;
-    showHearts();
-    say(KARINA_CHEER_LINES[Math.floor(Math.random() * KARINA_CHEER_LINES.length)], 3800);
+    const cheer = () => {
+      showHearts();
+      say(KARINA_CHEER_LINES[Math.floor(Math.random() * KARINA_CHEER_LINES.length)], 3800);
+    };
+    if (announceBlockedFor(SAY_INTERACTION)) deferAnnounce(cheer, 30_000);
+    else cheer();
   });
   window.api.onIdleCheck?.(() => {
-    if (!config || pressed || dragging || reminderRunning || flight) return;
-    knockUntil = performance.now() + 1400;
-    say('Yunny，还在吗？敲敲边框找你……', 5200);
-    scheduleFrame();
-    // A long idle spell also earns a weather moment once the knock has had
-    // its say; the idle timer re-arms only after Yunny is active again, so
-    // this cannot repeat back to back.
-    const epoch = weatherEpoch;
-    window.setTimeout(() => {
-      if (epoch === weatherEpoch) void startWeather('idle');
-    }, 7000);
+    if (!config || pressed) return;
+    // A long idle spell earns a weather moment once the knock has had its
+    // say; the idle timer re-arms only after Yunny is active again, so
+    // this cannot repeat back to back. The moment stays pending until it
+    // plays — a drag or a perch in between does not lose it.
+    idleWeatherPending = true;
+    window.setTimeout(() => void startWeather('idle'), 7000);
+    if (config.idleKnockEnabled === false) return;
+    const knock = () => {
+      knockUntil = performance.now() + 1400;
+      say('Yunny，还在吗？敲敲边框找你……', 5200);
+      scheduleFrame();
+    };
+    if (announceBlockedFor(SAY_INTERACTION)) deferAnnounce(knock, 5 * 60_000);
+    else knock();
   });
   window.api.onWakeGreeting?.(() => {
-    if (!config || pressed || dragging || reminderRunning || flight) return;
-    activity();
-    playAction('stretch');
-    const hour = new Date().getHours();
-    say(hour >= 5 && hour < 11 ? '早安，Yunny！伸个懒腰，今天也加油。'
-      : hour >= 11 && hour < 18 ? '回来啦！我刚睡醒，伸个懒腰。'
-      : '晚上好，Yunny。等你好久啦。', 5200);
+    if (!config || pressed) return;
+    const greet = () => {
+      activity();
+      playAction('stretch');
+      const hour = new Date().getHours();
+      say(hour >= 5 && hour < 11 ? '早安，Yunny！伸个懒腰，今天也加油。'
+        : hour >= 11 && hour < 18 ? '回来啦！我刚睡醒，伸个懒腰。'
+        : '晚上好，Yunny。等你好久啦。', 5200);
+    };
+    if (announceBlockedFor(SAY_INTERACTION)) deferAnnounce(greet, 5 * 60_000);
+    else greet();
   });
   window.api.onClipboardLong?.(() => {
-    if (!config || pressed || dragging || reminderRunning || flight) return;
-    say('复制了好长一段……要我帮你总结吗？点我打开聊天。', 7000);
-    speech.classList?.add('clickable');
+    if (!config || config.clipboardPromptEnabled === false || pressed) return;
+    const prompt = () => {
+      if (say('复制了好长一段……要我帮你总结吗？点我打开聊天。', 7000)) {
+        speech.classList?.add('clickable');
+      }
+    };
+    if (announceBlockedFor(SAY_INTERACTION)) deferAnnounce(prompt, 5 * 60_000);
+    else prompt();
   });
   speech.addEventListener?.('click', () => {
     if (!speech.classList.contains('clickable')) return;
     speech.classList?.remove('clickable');
     speech.hidden = true;
+    speechPriority = -1;
+    speechUntil = 0;
     window.api.openMuseChat?.();
   });
   // The right-click menu and the settings panel both reach the pet through this
@@ -2746,7 +3030,10 @@
     sampleDrag(event.screenX, event.screenY);
     if (event.buttons === 0) { release(); return; }
     if (!dragging && Math.hypot(event.screenX - pressAt.x, event.screenY - pressAt.y) > 5) {
-      dragging = true; perchEdge = null; cancelWeather(); activity(); canvas.style.cursor = 'grabbing';
+      dragging = true; perchEdge = null;
+      previewEdge = null; descending = false; taskbarSit = false;
+      fileHover = false; fileHoverSaid = false;
+      cancelWeather(); activity(); canvas.style.cursor = 'grabbing';
       const initialDx = event.screenX - pressAt.x;
       if (Math.abs(initialDx) >= 2) facing = initialDx < 0 ? -1 : 1;
       lastDragScreenX = event.screenX;
@@ -2771,6 +3058,9 @@
     groundAct = null;
     descending = false;
     previewEdge = null;
+    taskbarSit = false;
+    fileHover = false;
+    fileHoverSaid = false;
     landedAt = -Infinity;
     clickUntil = 0;
     dragSamples.length = 0;
@@ -2806,6 +3096,9 @@
     // from exactly where the cursor is, so the magnet stays out of that gesture.
     window.api.dragEnd(motionBox(), false);
     pressed = false; dragging = false; canvas.style.cursor = 'grab';
+    previewEdge = null;
+    fileHover = false;
+    fileHoverSaid = false;
     // No throwing any more: Rust decides snap-perch (edge dwell) vs umbrella
     // float-down to the ground below vs staying put.
     if (wasDragging) {
@@ -2825,7 +3118,11 @@
     // Every fiftieth pat gets counted out loud, after the tap's own answer.
     if (clicksTotal % 50 === 0) {
       const total = clicksTotal;
-      window.setTimeout(() => say(`这是你摸我的第 ${total} 次啦，记账本上都写着呢。`, 4200), 2000);
+      window.setTimeout(() => {
+        const line = () => say(`这是你摸我的第 ${total} 次啦，记账本上都写着呢。`, 4200);
+        if (announceBlocked()) deferAnnounce(line);
+        else line();
+      }, 2000);
     }
     greetIfFirstToday();
     markActiveDay();
@@ -2840,7 +3137,7 @@
     if (tapTimes.length >= 8 && now >= shyUntil) {
       tapTimes.length = 0;
       shyUntil = now + 4500;
-      say('别摸啦……害羞了，先躲一下。', 3600);
+      say('别摸啦……害羞了，先躲一下。', 3600, false, SAY_REMINDER);
       scheduleFrame();
     }
     const double = now - lastTapAt < DOUBLE_TAP_MS;
@@ -2891,6 +3188,9 @@
     // Clear any weather hold a previous renderer left behind, then one
     // weather moment after every startup, once she has settled.
     window.api.karinaWeatherActive?.(false);
+    // Owed from boot: pending before the first attempt, so a drag or a
+    // perch in the first seconds cannot kill the startup moment.
+    startupWeatherPending = true;
     window.setTimeout(() => void startWeather('startup'), 6000);
     scheduleFrame();
   }).catch((error) => {

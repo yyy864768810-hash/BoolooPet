@@ -245,6 +245,42 @@ await settle();
 assert.deepEqual(JSON.parse(JSON.stringify(calls.patches)),
   [{ updateAutoCheck: false }, { updateAutoDownload: false }]);
 
+// The Karina interaction toggles persist through config, defaulting on.
+calls.patches.length = 0;
+for (const [id, key] of [
+  ['file-drop-inbox', 'fileDropInboxEnabled'],
+  ['typing-cheer', 'typingCheerEnabled'],
+  ['clipboard-prompt', 'clipboardPromptEnabled'],
+  ['idle-knock', 'idleKnockEnabled'],
+]) {
+  element(id).checked = false;
+  change(id);
+  await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.patches.at(-1))), { [key]: false },
+    `${id} writes ${key}`);
+}
+
+// Autostart shows the real result: the stub refuses (returns false), so
+// the checkbox reverts and the hint explains instead of lying.
+element('auto-launch').checked = true;
+change('auto-launch');
+await settle();
+assert.equal(element('auto-launch').checked, false, 'a refused autostart reverts the checkbox');
+assert.match(element('auto-launch-status').textContent, /开机启动设置失败/,
+  'and shows the failure hint');
+
+// Turning auto-download on while a version waits starts it at once.
+updateState({ status: 'available', currentVersion: '0.6.5', version: '0.6.6',
+  autoCheck: true, autoDownload: false, channel: 'stable' });
+const downloadsBefore = calls.download;
+element('update-auto-download').checked = true;
+change('update-auto-download');
+await settle();
+assert.equal(calls.download, downloadsBefore + 1,
+  'enabling auto-download downloads the waiting update immediately');
+updateState({ status: 'unsupported', currentVersion: '0.6.5', manualUrl: RELEASES,
+  autoCheck: true, autoDownload: true, channel: 'stable' });
+
 // A language switch re-translates the status line built from the dictionary.
 locale = 'en';
 configChanged({ ...config, locale: 'en' });

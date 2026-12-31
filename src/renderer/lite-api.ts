@@ -172,6 +172,8 @@
     updateInstallWhenReady: () => call<UpdateState>('update_install_when_ready'),
     openProjectPage: () => send('open_project_page'),
     karinaInboxDrop: (paths: string[]) => call<KarinaInboxResult>('karina_inbox_drop', { paths }),
+    onKarinaInboxDone: (callback: (result: KarinaInboxResult) => void) =>
+      subscribe<KarinaInboxResult>('karina-inbox-done', callback),
     karinaMessagesPoll: () => call<KarinaMessage[]>('karina_messages_poll'),
     karinaWeather: () => call<KarinaWeather>('karina_weather'),
     karinaPeek: () => send('karina_peek'),

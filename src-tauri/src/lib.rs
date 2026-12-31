@@ -329,14 +329,20 @@ pub fn run() {
             karina::spawn_activity_watch(app.handle());
 
             // Safety net: the pet window starts hidden and is revealed by
-            // show_pet_window once the renderer is up. If that never happens (boot
-            // failure), show it anyway so the app is never just a tray icon.
+            // show_pet_window once the renderer is up. If that never happens
+            // (boot failure), the frontend never rendered: show the window so
+            // the app is never just a tray icon, but leave it click-through
+            // (A23) — an invisible, non-rendered window must not sit on the
+            // desktop eating clicks meant for whatever is underneath. If the
+            // renderer does come up later, its own hit-test polling takes
+            // click-through back over; tray reset also re-enables clicks.
             let watchdog = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(4000));
                 if let Some(pet) = watchdog.get_webview_window("pet") {
                     if !pet.is_visible().unwrap_or(true) {
-                        logfile::warn("the pet window was still hidden after 4s — showing it from the watchdog");
+                        logfile::warn("the pet window was still hidden after 4s — frontend not rendered; showing it click-through from the watchdog");
+                        let _ = pet.set_ignore_cursor_events(true);
                         let _ = pet.show();
                     }
                 }

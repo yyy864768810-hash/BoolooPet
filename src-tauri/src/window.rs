@@ -672,6 +672,16 @@ pub fn config_set(app: AppHandle, state: State<'_, ConfigState>, patch: Value) -
     state.persist();
     let _ = app.emit("config-changed", merged.clone());
 
+    // Update toggles take effect without a restart (C21): the updater reads
+    // config fresh at check time, and this re-emits its state so the pet /
+    // settings panel see the new auto-check/auto-download values at once.
+    if patch.get("updateAutoCheck").is_some()
+        || patch.get("updateAutoDownload").is_some()
+        || patch.get("updateChannel").is_some()
+    {
+        crate::updater::refresh_state(&app);
+    }
+
     // The tray labels / tooltip are localized, so a language switch re-labels them.
     let locale_after = crate::i18n::resolve(state.get("locale").as_str().unwrap_or("zh"));
     if locale_before != locale_after {
@@ -806,22 +816,18 @@ fn build_settings(app: &AppHandle, section: Option<String>) -> Result<(), String
     Ok(())
 }
 
-/// Whether Booloo is registered to start with the OS session.
+/// Whether Booloo is registered to start with the OS session. A stale
+/// registration (pointing at a moved/old exe) is corrected on the way
+/// through; see autostart.rs (C21).
 #[tauri::command]
 pub fn autolaunch_get(app: AppHandle) -> bool {
-    use tauri_plugin_autostart::ManagerExt;
-    app.autolaunch().is_enabled().unwrap_or(false)
+    crate::autostart::is_enabled_verified(&app)
 }
 
-/// Enable / disable auto-launch and report the resulting state.
+/// Enable / disable auto-launch and report the resulting state. Failure is
+/// surfaced as an error (the settings panel already shows it and reverts
+/// the checkbox) instead of silently reporting the requested state (C21).
 #[tauri::command]
-pub fn autolaunch_set(app: AppHandle, enabled: bool) -> bool {
-    use tauri_plugin_autostart::ManagerExt;
-    let manager = app.autolaunch();
-    let _ = if enabled {
-        manager.enable()
-    } else {
-        manager.disable()
-    };
-    manager.is_enabled().unwrap_or(enabled)
+pub fn autolaunch_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    crate::autostart::set_enabled(&app, enabled)
 }

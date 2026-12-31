@@ -129,6 +129,9 @@ interface KarinaInboxResult {
   copied: number;
   skipped: number;
   names: string[];
+  /** True when the copy runs in the background; the real outcome arrives
+   *  later via onKarinaInboxDone. */
+  pending?: boolean;
 }
 
 /**
@@ -393,8 +396,17 @@ interface CutoutPreviewResult {
 
 /** App configuration (persisted to userData/config.json) */
 interface AppConfig {
-  /** Show a short pet reaction when files are dropped onto its visible body. */
+  /** Bubble/reaction only when files are dropped onto its visible body;
+   *  the inbox transfer below is a separate switch. Default on. */
   fileDropReactions?: boolean;
+  /** Forward dropped files into Karina's inbox folder. Default on. */
+  fileDropInboxEnabled?: boolean;
+  /** Cheer when sustained fast typing is noticed. Default on. */
+  typingCheerEnabled?: boolean;
+  /** Offer to summarize a long copied text. Default on. */
+  clipboardPromptEnabled?: boolean;
+  /** Knock on the frame after a long idle spell. Default on. */
+  idleKnockEnabled?: boolean;
   /** Bring the pet to the screen center at the chosen standing interval. */
   standReminderEnabled?: boolean;
   standReminderMinutes?: number;
@@ -721,6 +733,8 @@ interface PetApi {
    * pick them up. Folders and oversized files are skipped, not copied.
    */
   karinaInboxDrop(paths: string[]): Promise<KarinaInboxResult>;
+  /** Background inbox copy finished; payload is the real outcome. */
+  onKarinaInboxDone(cb: (result: KarinaInboxResult) => void): () => void;
   /**
    * Take any messages Karina left in the inbox (`messages.json`). The file is
    * consumed by the read, so a message is returned once; a missing or broken

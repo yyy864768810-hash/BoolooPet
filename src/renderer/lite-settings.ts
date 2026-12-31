@@ -35,6 +35,10 @@
   const snapDwellValue = $<HTMLOutputElement>('snap-dwell-value');
   const customOutline = $<HTMLInputElement>('custom-outline');
   const fileDropReactions = $<HTMLInputElement>('file-drop-reactions');
+  const fileDropInbox = $<HTMLInputElement>('file-drop-inbox');
+  const typingCheer = $<HTMLInputElement>('typing-cheer');
+  const clipboardPrompt = $<HTMLInputElement>('clipboard-prompt');
+  const idleKnock = $<HTMLInputElement>('idle-knock');
   const standReminder = $<HTMLInputElement>('stand-reminder');
   const standInterval = $<HTMLSelectElement>('stand-interval');
   const standCustom = $<HTMLInputElement>('stand-custom');
@@ -43,6 +47,7 @@
   const hourlyChime = $<HTMLInputElement>('hourly-chime');
   const loadAwareness = $<HTMLInputElement>('load-awareness');
   const autoLaunch = $<HTMLInputElement>('auto-launch');
+  const autoLaunchStatus = $<HTMLParagraphElement>('auto-launch-status');
   const reminderText = $<HTMLInputElement>('reminder-text');
   const reminderTime = $<HTMLInputElement>('reminder-time');
   const reminderAdd = $<HTMLButtonElement>('reminder-add');
@@ -1007,6 +1012,10 @@
     snapDwellValue.textContent = snapDwell.value;
     customOutline.checked = cfg.customOutline === true;
     fileDropReactions.checked = cfg.fileDropReactions !== false;
+    fileDropInbox.checked = cfg.fileDropInboxEnabled !== false;
+    typingCheer.checked = cfg.typingCheerEnabled !== false;
+    clipboardPrompt.checked = cfg.clipboardPromptEnabled !== false;
+    idleKnock.checked = cfg.idleKnockEnabled !== false;
     const minutes = reminderMinutes(cfg);
     standReminder.checked = cfg.standReminderEnabled !== false;
     standInterval.value = [5, 10, 20, 30].includes(minutes) ? String(minutes) : 'custom';
@@ -1168,6 +1177,10 @@
   });
   customOutline.addEventListener('change', () => void window.api.setConfig({ customOutline: customOutline.checked }));
   fileDropReactions.addEventListener('change', () => void window.api.setConfig({ fileDropReactions: fileDropReactions.checked }));
+  fileDropInbox.addEventListener('change', () => void window.api.setConfig({ fileDropInboxEnabled: fileDropInbox.checked }));
+  typingCheer.addEventListener('change', () => void window.api.setConfig({ typingCheerEnabled: typingCheer.checked }));
+  clipboardPrompt.addEventListener('change', () => void window.api.setConfig({ clipboardPromptEnabled: clipboardPrompt.checked }));
+  idleKnock.addEventListener('change', () => void window.api.setConfig({ idleKnockEnabled: idleKnock.checked }));
   standReminder.addEventListener('change', saveStandReminder);
   standInterval.addEventListener('change', () => {
     if (standInterval.value === 'custom') {
@@ -1244,8 +1257,23 @@
       installUpdateButton.disabled = false;
     }
   });
-  updateAutoCheck.addEventListener('change', () => void window.api.setConfig({ updateAutoCheck: updateAutoCheck.checked }));
-  updateAutoDownload.addEventListener('change', () => void window.api.setConfig({ updateAutoDownload: updateAutoDownload.checked }));
+  updateAutoCheck.addEventListener('change', () => {
+    void window.api.setConfig({ updateAutoCheck: updateAutoCheck.checked });
+    // Turning it on takes effect now, not at the next launch: run the same
+    // (throttled) check the startup path would have run.
+    if (updateAutoCheck.checked) {
+      void window.api.updateCheck(false).then(renderUpdate).catch(() => {});
+    }
+  });
+  updateAutoDownload.addEventListener('change', () => {
+    void window.api.setConfig({ updateAutoDownload: updateAutoDownload.checked });
+    // Turning it on while a version is already waiting starts that download
+    // at once; turning it off only stops future background downloads (the
+    // manual download button comes back on the next snapshot).
+    if (updateAutoDownload.checked && lastUpdate?.status === 'available' && !lastUpdate.stale) {
+      void window.api.updateDownload().then(renderUpdate).catch(() => {});
+    }
+  });
   // Diagnostics: bundle the log into a folder the user picks, or open it in place.
   exportDiagnosticsButton.addEventListener('click', async () => {
     exportDiagnosticsButton.disabled = true;
@@ -1309,9 +1337,22 @@
     }
   });
   window.api.onUpdateState(renderUpdate);
-  autoLaunch.addEventListener('change', () => void window.api.autoLaunchSet(autoLaunch.checked).then((enabled) => {
-    autoLaunch.checked = enabled;
-  }).catch((error) => message(liteT('lite.autoLaunch.failed', { error: String(error) }), true)));
+  autoLaunch.addEventListener('change', () => {
+    const wanted = autoLaunch.checked;
+    autoLaunch.disabled = true;
+    autoLaunchStatus.textContent = '';
+    void window.api.autoLaunchSet(wanted).then((enabled) => {
+      // The checkbox shows what the OS actually has, not what was asked for:
+      // a refused registration comes back as the old value, with the hint.
+      autoLaunch.checked = enabled;
+      if (enabled !== wanted) {
+        autoLaunchStatus.textContent = liteT('lite.autoLaunch.failed', { error: '' });
+      }
+    }).catch((error) => {
+      autoLaunch.checked = !wanted;
+      autoLaunchStatus.textContent = liteT('lite.autoLaunch.failed', { error: String(error) });
+    }).finally(() => { autoLaunch.disabled = false; });
+  });
 
   void (async () => {
     // Translate before the first paint so no key is ever painted on screen.
