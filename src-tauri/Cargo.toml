@@ -1,6 +1,6 @@
 [package]
 name = "booloo"
-version = "0.7.7"
+version = "0.7.8"
 description = "Booloo · cross-platform desktop pet"
 authors = ["Booloo Contributors"]
 edition = "2021"

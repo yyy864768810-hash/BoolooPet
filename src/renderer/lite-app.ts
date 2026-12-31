@@ -179,8 +179,24 @@
   let shadowFraction = -1;
   /** Landing squash runs until this instant. */
   let landSquashUntil = 0;
-  /** Patted too much: hiding behind the frame, ears only, until then. */
-  let shyUntil = 0;
+  /**
+   * Patted too much: a shy hide. On a frame edge she slides behind it
+   * (clip on the edge line, ears/eyes/half-face peeking); on the ground
+   * there is no frame, so she covers her face in place instead. The mode
+   * is captured at trigger time — any state change that would move her
+   * cancels the hide rather than letting it play against a stale edge.
+   */
+  let shy: {
+    mode: LiteShyMode; startedAt: number; shiverUntil: number; earTaps: number;
+  } | null = null;
+  let shyLineIndex = 0;
+  /**
+   * Where she is, for shy-mode purposes, from perch.rs events. Tracked
+   * separately because a tap's mousedown clears taskbarSit/groundAct
+   * before the release that triggers the hide — reading those at trigger
+   * time would call a taskbar seat "ground" and lose the frame.
+   */
+  let shyContext: LiteShyMode = 'ground';
   const tapTimes: number[] = [];
   /**
    * A weather moment: a little cloud over her head for about a minute.
@@ -312,6 +328,8 @@
     weatherPending: startupWeatherPending || idleWeatherPending,
     perchEdge,
     perchMoving,
+    shy: shy ? shy.mode : null,
+    shyDepth: shy ? liteShyDepth(performance.now() - shy.startedAt) : 0,
     previewEdge,
     descending,
     fileHover,
@@ -605,6 +623,7 @@
   }
 
   function showSign(text: string) {
+    cancelShy();
     // Without the element (a trimmed page) the line still has to reach the user.
     if (!sign) { say(liteT('lite.pet.reminder', { text }), 8000, false, SAY_MESSAGE); return; }
     speech.hidden = true;
@@ -644,6 +663,40 @@
     hearts.style.animation = '';
     if (heartsTimer !== null) window.clearTimeout(heartsTimer);
     heartsTimer = window.setTimeout(() => { hearts.hidden = true; heartsTimer = null; }, 1300);
+  }
+
+  // ---------- shy hide ----------
+  const SHY_LINES = [
+    '别摸啦……害羞了，先躲一下。',
+    '呜……要被摸秃了',
+    '再摸我要收费了哦',
+    '耳朵都要被摸热了……',
+  ];
+
+  /** Is a shy hide playing at `now` (and not past its own end)? */
+  function shyActive(now = performance.now()) {
+    return !!shy && now - shy.startedAt < LITE_SHY_TOTAL_MS;
+  }
+
+  /**
+   * End a shy hide at once, fully restored. Every state change that moves
+   * her or claims her attention calls this — crawl/follow, drag, weather,
+   * a Karina message or sign, descent, fullscreen/hide, sleep, an edge
+   * change or a ground transition — so the clip never plays against a
+   * frame she has already left.
+   */
+  function cancelShy() {
+    shy = null;
+  }
+
+  /** Start a shy hide wherever she currently is. */
+  function startShy(now: number) {
+    const mode: LiteShyMode = shyContext;
+    shy = { mode, startedAt: now, shiverUntil: 0, earTaps: 0 };
+    const line = SHY_LINES[shyLineIndex % SHY_LINES.length];
+    shyLineIndex++;
+    say(line, 3400, false, SAY_REMINDER);
+    scheduleFrame();
   }
 
   // ---------- blinking ----------
@@ -730,6 +783,7 @@
   function playAction(name: string) {
     if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
         !Object.prototype.hasOwnProperty.call(actionMs, name)) return;
+    cancelShy();
     const kind = name as PetAction;
     activity();
     clickUntil = 0;
@@ -753,7 +807,7 @@
    */
   function petStrokeMove(x: number, y: number, buttons: number) {
     const now = performance.now();
-    const region = buttons || pressed || dragging || flight || launchPending || reminderRunning || tray || now < pettingCooldownUntil
+    const region = buttons || pressed || dragging || flight || launchPending || reminderRunning || tray || shyActive(now) || now < pettingCooldownUntil
       ? null
       : regionAt(x, y);
     if (!region) {
@@ -835,6 +889,7 @@
   async function runStandReminder() {
     if (reminderRunning || pressed || dragging || config?.standReminderEnabled === false) return;
     reminderRunning = true;
+    cancelShy();
     perchEdge = null;
     clickUntil = 0;
     activity();
@@ -858,6 +913,7 @@
   async function runReminder(text: string) {
     if (reminderRunning) return;
     reminderRunning = true;
+    cancelShy();
     perchEdge = null;
     clickUntil = 0;
     activity();
@@ -982,6 +1038,8 @@
           window.setTimeout(announce, 3000);
           return;
         }
+        // A Karina message outranks hiding: she comes out to deliver it.
+        cancelShy();
         activity();
         clickUntil = performance.now() + 900;
         if (message.outfit) {
@@ -1069,7 +1127,7 @@
 
   /**
    * Places a weather moment does not fit: draped over a side or bottom
-   * edge (window, screen or taskbar), sunk shy behind the frame, sitting
+   * edge (window, screen or taskbar), sitting
    * or sleeping on the ground, or crawling to an edge. The outfit pose is
    * anchored by her feet while a perch pose is anchored on the edge, so
    * weather there left her standing half in, half out of the frame,
@@ -1078,7 +1136,7 @@
    * draping over a top edge are fine: pose and cloud both fit.
    */
   function weatherBlockedByPerch() {
-    return perchMoving !== 0 || taskbarSit || performance.now() < shyUntil
+    return perchMoving !== 0 || taskbarSit
       || perchEdge === 'left' || perchEdge === 'right' || perchEdge === 'bottom'
       || groundAct === 'sit' || groundAct === 'sleep';
   }
@@ -1142,6 +1200,8 @@
     }
     if (source === 'startup') startupWeatherPending = false;
     else idleWeatherPending = false;
+    // A weather moment outranks a shy hide: she comes out for the cloud.
+    cancelShy();
     const now = performance.now();
     weather = {
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
@@ -1611,6 +1671,7 @@
 
   /** Show the tray above the pet's head. */
   function openTray() {
+    cancelShy();
     if (!config || pressed || dragging || reminderRunning || eating || toy) return;
     activity();
     // A treat is also how you wake a sleeping cat up.
@@ -1623,6 +1684,7 @@
   /** Eat one treat: it falls from the tray to the pet's paws, then disappears. */
   function startEating(food: CareFood) {
     if (!config || eating) return;
+    cancelShy();
     const now = performance.now();
     if (!careWillEat(needs.hunger)) {
       activity();
@@ -1664,6 +1726,7 @@
 
   /** Start a play session: the wand swings, the pet lunges, catches pay off. */
   function startToy() {
+    cancelShy();
     if (!config || pressed || dragging || reminderRunning || eating || tray || toy) return;
     const now = performance.now();
     activity();
@@ -2376,9 +2439,15 @@
       // ground keep the old behaviour: their anchors already agree.
       const anchoredPerch = perchEdge === 'left' || perchEdge === 'right' ||
         perchEdge === 'bottom' || taskbarSit || groundAct === 'sit';
-      const shy = now < shyUntil && state !== 'held' && state !== 'thrown'
-        && !!litePackAnimation(definition, 'perch-bottom');
-      const perchName = shy ? 'perch-bottom'
+      // A shy hide keeps the pose of the edge she is actually on (the old
+      // code swapped every edge to perch-bottom and sank her to a fixed
+      // clip, which left severed ears floating wherever she happened to
+      // be). Ground/taskbar hides are handled in their own branches below.
+      const shyNow = shyActive(now) && state !== 'held' && state !== 'thrown'
+        && !dragging && !previewEdge && !descending && !perchMoving;
+      const shyEdge = shyNow && shy && shy.mode !== 'ground' && shy.mode !== 'taskbar'
+        ? shy.mode : null;
+      const perchName = shyEdge ? litePackPerchAnimation(definition, shyEdge)
         : previewEdge && dragging
         ? litePackPerchAnimation(definition, previewEdge)
         : perchEdge && !reminderRunning
@@ -2399,6 +2468,9 @@
       const wanted = previewEdge && dragging && perchName ? perchName
         : descending ? (litePackAnimation(definition, 'landing') ? 'landing' : 'outfit-umbrella-idle')
         : state === 'held' || state === 'thrown' ? litePackStateName(state)
+        : shyEdge && perchName ? perchName
+        : shyNow && shy?.mode === 'taskbar' ? 'sleep'
+        : shyNow && shy?.mode === 'ground' && groundAct !== 'sit' && groundAct !== 'sleep' ? 'click'
         : anchoredPerch && perchName ? perchName
         : taskbarSit || groundAct === 'sit' ? 'sleep'
         : groundAct === 'walk' ? 'walk'
@@ -2452,15 +2524,25 @@
           // breathe around it: a slow rise/fall, a tail-wag sway, a lean
           // towards the cursor, and a squash when patted. The side pose is
           // drawn peeking from the left; the right edge mirrors it.
-          const mirrored = !shy && (previewEdge && dragging ? previewEdge : perchEdge) === 'right';
+          const mirrored = (previewEdge && dragging ? previewEdge : perchEdge) === 'right';
           const anchor = litePackPerchAnchor(definition, perchName, false);
-          // Shy: sunk behind the frame, clipped so only her ears show.
-          const anchorTargetY = shy ? 255 : 210;
-          x = 150 - anchor.x * width;
-          y = anchorTargetY - anchor.y * height;
-          if (shy) {
+          const anchorTargetY = 210;
+          // Shy hide: slide behind the frame and clip on the edge line
+          // itself (the anchor point perch.rs glued to the frame), so the
+          // window interior can never show a sliver of her and the ears
+          // are never severed by a fixed clip. A window move carries the
+          // whole pet window, clip included, in the same frame.
+          const shyGeo = shyEdge && shy
+            ? liteShyGeometry(shyEdge, liteShyDepth(now - shy.startedAt), width, height)
+            : null;
+          const shiver = shyGeo && shy && now < shy.shiverUntil ? Math.sin(now / 28) * 1.6 : 0;
+          const shyDx = shyGeo ? (mirrored ? -shyGeo.dx : shyGeo.dx) : 0;
+          x = 150 - anchor.x * width + shyDx + (shyEdge === 'top' || shyEdge === 'bottom' ? shiver : 0);
+          y = anchorTargetY - anchor.y * height + (shyGeo?.dy ?? 0)
+            + (shyEdge === 'left' || shyEdge === 'right' ? shiver : 0);
+          if (shyGeo?.clip) {
             ctx.beginPath();
-            ctx.rect(0, 0, 300, 196);
+            ctx.rect(shyGeo.clip.x, shyGeo.clip.y, shyGeo.clip.w, shyGeo.clip.h);
             ctx.clip();
           }
           if (now - lastCursorPollAt > 300) {
@@ -2471,8 +2553,8 @@
               leanTargetY = far ? 0 : Math.max(-1, Math.min(1, dy / 500)) * 2;
             }).catch(() => {});
           }
-          leanX += (leanTargetX - leanX) * 0.08;
-          leanY += (leanTargetY - leanY) * 0.08;
+          leanX += ((shyGeo ? 0 : leanTargetX) - leanX) * 0.08;
+          leanY += ((shyGeo ? 0 : leanTargetY) - leanY) * 0.08;
           const sleepy = lateNightSleepiness();
           const breath = Math.sin(now / (900 + sleepy * 900));
           let scaleX = 1 - 0.008 * breath;
@@ -2488,7 +2570,7 @@
           if (now < knockUntil) {
             rotation += 0.018 * Math.sin(now / 42);
           }
-          if (action) {
+          if (action && !shyGeo) {
             // Anchored reaction (B6): the wave/yawn/stretch/scratch plays
             // as squash and sway around the edge anchor, never a pose swap.
             const progress = Math.max(0, Math.min(1, (now - action.started) / action.duration));
@@ -2499,7 +2581,7 @@
             else if (action.kind === 'scratch') rotation += 0.03 * Math.sin(now / 60) * pulse;
             else { scaleX += 0.02 * pulse; scaleY -= 0.025 * pulse; }
           }
-          if (fileHover || tray || toy || eating) {
+          if (!shyGeo && (fileHover || tray || toy || eating)) {
             // Reaching for a file / treat / wand while draped: lean in.
             rotation += 0.025 * Math.sin(now / 300);
             scaleY += 0.015 * Math.sin(now / 300);
@@ -2516,11 +2598,38 @@
           }
           ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
           visibleRect = { x: mirrored ? 300 - (x + width) : x, y, w: width, h: height };
+          if (shyGeo?.clip) {
+            // Only the exposed part is visible, clickable and bubbled over.
+            const clip = shyGeo.clip;
+            const ix = Math.max(visibleRect.x, clip.x);
+            const iy = Math.max(visibleRect.y, clip.y);
+            visibleRect = {
+              x: ix, y: iy,
+              w: Math.max(1, Math.min(visibleRect.x + visibleRect.w, clip.x + clip.w) - ix),
+              h: Math.max(1, Math.min(visibleRect.y + visibleRect.h, clip.y + clip.h) - iy),
+            };
+          }
           poseWake = now + 50;
-        } else if ((taskbarSit || groundAct === 'sit') && wanted === 'sleep') {
+        } else if ((taskbarSit || groundAct === 'sit' || (shyNow && shy?.mode === 'taskbar')) && wanted === 'sleep') {
           // Sitting on the taskbar's top edge (anchor point again), legs
           // swinging: a gentle sway around the seat.
           y = groundAct === 'sit' ? 293 - height : 210 - height * 735 / 768;
+          // Taskbar shy hide: sink behind the taskbar's top edge (the seat
+          // anchor line), ears and eyes peeking over it. A ground sit has
+          // no frame, so it only squashes in place.
+          const seatShyGeo = shyNow && shy?.mode === 'taskbar' && groundAct !== 'sit'
+            ? liteShyGeometry('taskbar', liteShyDepth(now - shy.startedAt), width, height)
+            : null;
+          const seatShyDepth = shyNow && shy ? liteShyDepth(now - shy.startedAt) : 0;
+          if (seatShyGeo) {
+            y += seatShyGeo.dy;
+            if (now < (shy?.shiverUntil ?? 0)) x += Math.sin(now / 28) * 1.6;
+            if (seatShyGeo.clip) {
+              ctx.beginPath();
+              ctx.rect(seatShyGeo.clip.x, seatShyGeo.clip.y, seatShyGeo.clip.w, seatShyGeo.clip.h);
+              ctx.clip();
+            }
+          }
           ctx.translate(150, 210);
           let seatRotation = 0.022 * Math.sin(now / 640);
           let seatScaleX = 1;
@@ -2534,7 +2643,13 @@
             seatScaleX += 0.03 * pulse;
             seatScaleY -= 0.04 * pulse;
           }
-          if (fileHover || tray || toy || eating) seatRotation += 0.025 * Math.sin(now / 300);
+          if (!seatShyGeo && (fileHover || tray || toy || eating)) seatRotation += 0.025 * Math.sin(now / 300);
+          if (shyNow && shy?.mode === 'ground') {
+            // Cover-face squash on a ground sit: no slide, no clip.
+            seatScaleX += 0.04 * seatShyDepth;
+            seatScaleY -= 0.06 * seatShyDepth;
+            seatRotation += 0.03 * Math.sin(now / 240) * seatShyDepth;
+          }
           if (clickUntil > now) {
             const pat = Math.sin(Math.PI * Math.min(1, (clickUntil - now) / 580));
             seatScaleX += 0.035 * pat;
@@ -2548,8 +2663,28 @@
           }
           ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
           visibleRect = { x, y, w: width, h: height };
+          if (seatShyGeo?.clip) {
+            const clip = seatShyGeo.clip;
+            const iy = Math.max(visibleRect.y, clip.y);
+            visibleRect = {
+              x: visibleRect.x, y: iy, w: visibleRect.w,
+              h: Math.max(1, Math.min(visibleRect.y + visibleRect.h, clip.y + clip.h) - iy),
+            };
+          }
           poseWake = now + 50;
         } else {
+          if (shyNow && shy?.mode === 'ground') {
+            // No frame on the ground: cover-face in place — squash and
+            // sway around her feet, hearts do the rest. No slide, no
+            // clip, and the click pose shares the idle foot anchor, so
+            // nothing jumps.
+            const depth = liteShyDepth(now - shy.startedAt);
+            const shiverX = now < shy.shiverUntil ? Math.sin(now / 28) * 1.6 : 0;
+            ctx.translate(150 + shiverX, 293);
+            ctx.rotate(0.035 * Math.sin(now / 240) * depth);
+            ctx.scale(1 + 0.045 * depth, 1 - 0.065 * depth);
+            ctx.translate(-150, -293);
+          }
           if (now < landSquashUntil) {
             // Touchdown: feet planted, body squashes, then recovers.
             const squash = Math.sin(Math.PI * Math.min(1, (landSquashUntil - now) / 420));
@@ -2581,7 +2716,14 @@
     updateMood(now);
     // The sign follows the pet instead of being pinned to wherever it arrived.
     if (signVisible()) sign!.style.bottom = `${Math.min(248, 300 - visibleRect.y + 44)}px`;
-    if (!speech.hidden) speech.style.bottom = `${Math.min(240, 300 - visibleRect.y + 6)}px`;
+    if (!speech.hidden) {
+      speech.style.bottom = `${Math.min(240, 300 - visibleRect.y + 6)}px`;
+      // While shy-hiding the bubble sits over the exposed part, not the
+      // middle of the window where the rest of her used to be.
+      speech.style.left = shyActive(now)
+        ? `${Math.max(70, Math.min(230, visibleRect.x + visibleRect.w / 2))}px`
+        : '50%';
+    }
   }
 
   async function pollEdge(now: number) {
@@ -2616,7 +2758,7 @@
     if (walkUntil > now || clickUntil > now) return true;
     if (activeAction && now < activeAction.started + activeAction.duration) return true;
     if (tray || eating || toy) return true;
-    if (perchEdge || perchMoving || fileHover || taskbarSit || groundAct || descending || previewEdge || now < landSquashUntil || now < knockUntil || now < shyUntil) return true;
+    if (perchEdge || perchMoving || fileHover || taskbarSit || groundAct || descending || previewEdge || now < landSquashUntil || now < knockUntil || shyActive(now)) return true;
     if (weather) return true;
     return false;
   }
@@ -2687,6 +2829,12 @@
       if (descending && now - descendingSince > 20_000) descending = false;
       if (fileHover && now - fileHoverSince > 6000) { fileHover = false; fileHoverSaid = false; }
       if (taskbarSit && now - taskbarSitSince > 180_000) taskbarSit = false;
+      // Shy-hide watchdog: the animation ends itself at LITE_SHY_TOTAL_MS;
+      // anything older (a lost frame, a stuck clock) restores her fully
+      // rather than leaving her half behind the frame forever. Sleep
+      // onset also outranks hiding.
+      if (shy && (now - shy.startedAt > LITE_SHY_TOTAL_MS + 1500 || sleepUntil > now)) cancelShy();
+      else if (shy && now - shy.startedAt >= LITE_SHY_TOTAL_MS) cancelShy();
       checkLongPress(now);
       checkCare(now);
       update(now);
@@ -2736,7 +2884,7 @@
    * notice it, and the loop is already running anyway.
    */
   function checkLongPress(now: number) {
-    if (!pressed || dragging || longPressFired || reminderRunning || !config) return;
+    if (!pressed || dragging || longPressFired || reminderRunning || !config || shyActive(now)) return;
     if (now - pressStartedAt < LONG_PRESS_MS) return;
     longPressFired = true;
     // Held too long: the pet stops enjoying it, scratches its head and asks.
@@ -2827,6 +2975,7 @@
   window.api.onKarinaInboxDone?.(confirmInbox);
   window.api.onPetAction((name) => {
     if (name === 'sleep-now') {
+      cancelShy();
       cancelWeather();
       activity();
       sleepUntil = performance.now() + 10 * 60_000;
@@ -2841,9 +2990,18 @@
   // them. Either way announcements defer instead of firing unseen.
   document.addEventListener?.('visibilitychange', () => {
     petHidden = (document as unknown as { hidden?: boolean }).hidden === true;
+    if (petHidden) cancelShy();
     if (!petHidden) schedulePendingWeather(1000);
   });
   window.api.onPerchEdge?.((edge) => {
+    // Crawl, descent, ground, edge change, hide/fullscreen: any perch
+    // state change cancels a shy hide, whose clip belongs to the old
+    // frame. (A snap preview only arms during a drag, which already
+    // cancelled it at drag start.)
+    if (!edge.startsWith('preview:')) cancelShy();
+    if (edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right') shyContext = edge;
+    else if (edge === 'taskbar') shyContext = 'taskbar';
+    else if (!edge.startsWith('preview:') && edge !== 'visible') shyContext = 'ground';
     if (edge === 'hidden' || edge === 'fullscreen') {
       petHidden = true;
     } else if (edge === 'visible') {
@@ -3030,7 +3188,7 @@
     sampleDrag(event.screenX, event.screenY);
     if (event.buttons === 0) { release(); return; }
     if (!dragging && Math.hypot(event.screenX - pressAt.x, event.screenY - pressAt.y) > 5) {
-      dragging = true; perchEdge = null;
+      dragging = true; perchEdge = null; cancelShy(); shyContext = 'ground';
       previewEdge = null; descending = false; taskbarSit = false;
       fileHover = false; fileHoverSaid = false;
       cancelWeather(); activity(); canvas.style.cursor = 'grabbing';
@@ -3130,15 +3288,29 @@
     noteTapMoment();
     clickUntil = now + 580;
     activity();
+    // Tapping the exposed ears/part while she hides: a shiver and hearts,
+    // but she stays hidden — it neither ends the hide early nor extends
+    // it, and only the first few taps answer so it cannot be farmed.
+    if (shyActive(now) && shy) {
+      if (shy.earTaps < 3) {
+        shy.earTaps++;
+        shy.shiverUntil = now + 450;
+        showHearts();
+      }
+      scheduleFrame();
+      return;
+    }
     // Patted a lot in a short burst: she gets shy and hides behind the
-    // frame with just her ears showing for a few seconds.
+    // frame (or covers her face on the ground) for a few seconds.
     tapTimes.push(now);
     while (tapTimes.length && now - tapTimes[0] > 10_000) tapTimes.shift();
-    if (tapTimes.length >= 8 && now >= shyUntil) {
+    if (tapTimes.length >= 8 && !shyActive(now)) {
       tapTimes.length = 0;
-      shyUntil = now + 4500;
-      say('别摸啦……害羞了，先躲一下。', 3600, false, SAY_REMINDER);
-      scheduleFrame();
+      startShy(now);
+      // The shy line outranks the tap's own answer below.
+      lastTapAt = now;
+      settleAchievements();
+      return;
     }
     const double = now - lastTapAt < DOUBLE_TAP_MS;
     lastTapAt = now;
