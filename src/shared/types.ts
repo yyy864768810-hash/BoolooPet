@@ -163,6 +163,25 @@ interface KarinaWeather {
   source: 'file' | 'season';
 }
 
+/**
+ * One contextual line from Karina's batch in
+ * `Desktop/Karina收件箱/smart-lines.json`, written a few times a day
+ * about Yunny's actual day / songs. The pet draws locally: proactively
+ * every few minutes, and on pats. `hours` is an optional [start, end)
+ * local-hour window.
+ */
+interface KarinaSmartLine {
+  text: string;
+  kind: 'proactive' | 'pet' | 'double' | 'longpress' | 'any';
+  hours?: [number, number];
+}
+
+/** A smart-lines batch; an empty `lines` means the fixed pool speaks. */
+interface KarinaSmartLines {
+  generated_at: string | null;
+  lines: KarinaSmartLine[];
+}
+
 /** i18n dictionary value: a string, or an array (e.g. the click speech lines) */
 type I18nValue = string | string[];
 
@@ -401,6 +420,8 @@ interface AppConfig {
   fileDropReactions?: boolean;
   /** Forward dropped files into Karina's inbox folder. Default on. */
   fileDropInboxEnabled?: boolean;
+  /** Karina's batch-written contextual lines. Default on. */
+  karinaSmartReply?: boolean;
   /** Cheer when sustained fast typing is noticed. Default on. */
   typingCheerEnabled?: boolean;
   /** Offer to summarize a long copied text. Default on. */
@@ -741,6 +762,11 @@ interface PetApi {
    * file simply answers with an empty list.
    */
   karinaMessagesPoll(): Promise<KarinaMessage[]>;
+  /**
+   * Karina's current smart-lines batch (`smart-lines.json` in the
+   * inbox). Missing / malformed / stale (>48 h) reads as an empty batch.
+   */
+  karinaSmartLines(): Promise<KarinaSmartLines>;
   /** Changsha's weather (or a seasonal guess) for a weather moment. */
   karinaWeather(): Promise<KarinaWeather>;
   /** Move to the foreground window's bottom edge and peek over it. */

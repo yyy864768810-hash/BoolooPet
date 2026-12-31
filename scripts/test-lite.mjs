@@ -910,7 +910,7 @@ assert.match(appSource, /litePackFrameRect\(definition/);
 assert.match(appSource, /pack\.sheet, frame\.x, frame\.y/);
 const apiSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-api.ts'), 'utf8');
 for (const command of ['pet_list', 'pet_import', 'pet_export', 'pet_remove',
-  'karina_inbox_drop', 'karina_messages_poll', 'open_muse_chat', 'karina_peek',
+  'karina_inbox_drop', 'karina_messages_poll', 'karina_smart_lines', 'open_muse_chat', 'karina_peek',
   'cursor_offset', 'karina_weather', 'perch-edge', 'typing-cheer', 'idle-check', 'wake-greeting',
   'clipboard-long', 'tauri://drag-enter', 'tauri://drag-leave']) {
   assert.match(apiSource, new RegExp(command), `lite-api is missing the ${command} bridge`);
@@ -920,7 +920,8 @@ assert.match(libSource, /mod petpack;/);
 assert.match(libSource, /mod karina;/);
 assert.match(libSource, /mod perch;/);
 for (const command of ['petpack::pet_list', 'petpack::pet_import', 'petpack::pet_export', 'petpack::pet_remove',
-  'karina::karina_inbox_drop', 'karina::karina_messages_poll', 'karina::karina_weather', 'opener::open_muse_chat',
+  'karina::karina_inbox_drop', 'karina::karina_messages_poll', 'karina::karina_smart_lines',
+  'karina::karina_weather', 'opener::open_muse_chat',
   'perch::karina_peek', 'window::cursor_offset']) {
   assert.match(libSource, new RegExp(command), `${command} is not registered`);
 }

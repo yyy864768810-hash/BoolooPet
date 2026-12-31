@@ -390,6 +390,7 @@ pub fn run() {
             opener::open_muse_chat,
             karina::karina_inbox_drop,
             karina::karina_messages_poll,
+            karina::karina_smart_lines,
             karina::karina_weather,
             perch::karina_peek,
             perch::karina_drop,

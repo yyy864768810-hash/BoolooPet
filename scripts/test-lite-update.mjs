@@ -252,6 +252,7 @@ for (const [id, key] of [
   ['typing-cheer', 'typingCheerEnabled'],
   ['clipboard-prompt', 'clipboardPromptEnabled'],
   ['idle-knock', 'idleKnockEnabled'],
+  ['karina-smart-reply', 'karinaSmartReply'],
 ]) {
   element(id).checked = false;
   change(id);

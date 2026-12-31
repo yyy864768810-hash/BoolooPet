@@ -699,6 +699,114 @@
     scheduleFrame();
   }
 
+  // ---------- Karina smart lines ----------
+  /**
+   * Karina writes a batch of contextual lines (his day, his songs) to
+   * `smart-lines.json` a few times a day; the pet draws from it locally
+   * — proactively every few minutes, and on pats — instead of asking
+   * per gesture. A missing / malformed / stale (>48 h) batch is simply
+   * no batch: the fixed pool speaks and nothing errors. Lines are
+   * drawn without repeating until the matching pool is exhausted, then
+   * that pool reshuffles.
+   */
+  let smartLines: KarinaSmartLine[] = [];
+  let smartLinesBatch = '';
+  const smartUsed = new Set<number>();
+  let nextSmartLoadAt = 0;
+  let nextSmartAt = performance.now() + (4 + Math.random() * 3) * 60_000;
+  /** Yunny has been away >30 min (Rust idle-check): chat less often. */
+  let userLongIdle = false;
+
+  async function loadSmartLines() {
+    const now = Date.now();
+    if (performance.now() < nextSmartLoadAt) return;
+    nextSmartLoadAt = performance.now() + 10 * 60_000;
+    let batch: KarinaSmartLines | null = null;
+    try {
+      batch = await window.api.karinaSmartLines?.() ?? null;
+    } catch {
+      batch = null; // older backend: fixed pool only
+    }
+    const generatedAt = batch?.generated_at ?? '';
+    const generatedMs = generatedAt ? Date.parse(generatedAt) : NaN;
+    const fresh = Number.isFinite(generatedMs)
+      && now - generatedMs <= 48 * 60 * 60_000
+      && generatedMs - now <= 60 * 60_000;
+    const lines = fresh && Array.isArray(batch?.lines)
+      ? batch.lines.filter(line => line && typeof line.text === 'string' && line.text.trim())
+      : [];
+    if (generatedAt !== smartLinesBatch || lines.length !== smartLines.length) {
+      smartLinesBatch = generatedAt;
+      smartUsed.clear();
+    }
+    smartLines = lines;
+  }
+
+  /**
+   * Draw one smart line for `kind` (or 'any'), honouring its hour window
+   * and the no-repeat deck. Null when the batch has nothing for this
+   * gesture right now — the caller falls back to the fixed pool.
+   */
+  function drawSmartLine(kind: KarinaSmartLine['kind']): string | null {
+    if (!config || config.karinaSmartReply === false || !smartLines.length) return null;
+    const hour = new Date().getHours();
+    const candidates = smartLines
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => (line.kind === kind || line.kind === 'any')
+        && (!Array.isArray(line.hours)
+          || (line.hours[0] <= hour && hour < line.hours[1])));
+    if (!candidates.length) return null;
+    let fresh = candidates.filter(({ index }) => !smartUsed.has(index));
+    if (!fresh.length) {
+      // Pool exhausted: reshuffle this pool for a new round.
+      candidates.forEach(({ index }) => smartUsed.delete(index));
+      fresh = candidates;
+    }
+    const picked = fresh[Math.floor(Math.random() * fresh.length)];
+    smartUsed.add(picked.index);
+    return picked.line.text.trim().slice(0, 60);
+  }
+
+  /**
+   * Proactive smart chatter: daytime (8:00-23:30), ground or perched,
+   * never while busy (drag / weather / descent / hidden / asleep /
+   * bubble showing). Every 4-7 minutes, ~20 while Yunny is long idle.
+   * Ambient priority: messages and reminders always outrank it.
+   */
+  function checkSmartLine() {
+    void loadSmartLines();
+    const now = performance.now();
+    if (now < nextSmartAt) return;
+    if (!config || config.karinaSmartReply === false) {
+      nextSmartAt = now + 4 * 60_000;
+      return;
+    }
+    const date = new Date();
+    const minutes = date.getHours() * 60 + date.getMinutes();
+    if (minutes < 8 * 60 || minutes >= 23 * 60 + 30) {
+      nextSmartAt = now + 30 * 60_000; // night: let him be
+      return;
+    }
+    if (pressed || dragging || descending || flight || launchPending
+      || reminderRunning || tray || toy || eating || weather || shyActive(now)
+      || perchMoving || previewEdge || announceBlocked() || speechBusy(now)) {
+      nextSmartAt = now + 60_000; // busy: try again in a minute
+      return;
+    }
+    const line = drawSmartLine('proactive');
+    if (!line) {
+      nextSmartAt = now + 2 * 60_000; // no batch yet: check back soon
+      return;
+    }
+    if (!say(line, 5200, false, SAY_AMBIENT)) {
+      nextSmartAt = now + 60_000;
+      return;
+    }
+    nextSmartAt = now + (userLongIdle
+      ? 18 + Math.random() * 4
+      : 4 + Math.random() * 3) * 60_000;
+  }
+
   // ---------- blinking ----------
   /**
    * Which idle column to draw. Only the resting pose blinks: while the pet
@@ -840,12 +948,12 @@
     markActiveDay();
     awardAffinity(stroked === 'head' ? 'petHead' : 'petBody');
     if (stroked === 'head') {
-      say(karinaLine(0.3) ?? liteT('lite.pet.petting'), 2000);
+      say(drawSmartLine('pet') ?? karinaLine(0.3) ?? liteT('lite.pet.petting'), 2000);
     } else {
       // A groomed back reads as "that was good": the pet answers by grooming.
       playAction('groom');
       // After the action, because starting one clears whatever bubble was up.
-      say(karinaLine(0.3) ?? liteT('lite.pet.purring'), 2200);
+      say(drawSmartLine('pet') ?? karinaLine(0.3) ?? liteT('lite.pet.purring'), 2200);
     }
     bumpAchievement('pets');
     settleAchievements();
@@ -2028,6 +2136,7 @@
       checkHunger();
       checkSleepNudge();
       checkHum();
+      checkSmartLine();
       void pollKarinaMessages();
     }
     const now = performance.now();
@@ -2897,7 +3006,7 @@
       say(liteT('lite.pet.sleepPoke'), 2400);
       return;
     }
-    say(liteT(region === 'head' ? 'lite.pet.pokeHead' : 'lite.pet.pokeBody'), 2200);
+    say(drawSmartLine('pet') ?? liteT(region === 'head' ? 'lite.pet.pokeHead' : 'lite.pet.pokeBody'), 2200);
   }
 
   /**
@@ -2912,7 +3021,7 @@
     // Held too long: the pet stops enjoying it, scratches its head and asks.
     activity();
     startAction('scratch', now);
-    say(liteT('lite.pet.longPress'), 2600);
+    say(drawSmartLine('longpress') ?? liteT('lite.pet.longPress'), 2600);
     bumpAchievement('holds');
     settleAchievements();
   }
@@ -3131,6 +3240,7 @@
     scheduleFrame();
   });
   window.api.onTypingCheer?.(() => {
+    userLongIdle = false;
     if (!config || config.typingCheerEnabled === false || pressed || tray || toy || eating) return;
     if (liteCurrentLocale() !== 'zh') return;
     const cheer = () => {
@@ -3141,6 +3251,7 @@
     else cheer();
   });
   window.api.onIdleCheck?.(() => {
+    userLongIdle = true;
     if (!config || pressed) return;
     // A long idle spell earns a weather moment once the knock has had its
     // say; the idle timer re-arms only after Yunny is active again, so
@@ -3158,6 +3269,7 @@
     else knock();
   });
   window.api.onWakeGreeting?.(() => {
+    userLongIdle = false;
     if (!config || pressed) return;
     const greet = () => {
       activity();
@@ -3300,6 +3412,7 @@
     const now = performance.now();
     // Every tap counts towards the day's heatmap square, whether the pet was
     // asleep, happy about it or not.
+    userLongIdle = false;
     bumpDaily('clicks');
     clicksTotal = (clicksTotal < 0 ? 0 : clicksTotal) + 1;
     // Every fiftieth pat gets counted out loud, after the tap's own answer.
@@ -3356,7 +3469,7 @@
     awardAffinity('doubleTap');
     bumpAchievement('doubleTaps');
     // After the action: starting one clears whatever bubble was on screen.
-    say(karinaLine(0.4) ?? liteT('lite.pet.doubleTap'), 2400);
+    say(drawSmartLine('double') ?? karinaLine(0.4) ?? liteT('lite.pet.doubleTap'), 2400);
     settleAchievements();
   }
   window.addEventListener('mouseup', (event) => {

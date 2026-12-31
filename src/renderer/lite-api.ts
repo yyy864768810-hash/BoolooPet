@@ -175,6 +175,7 @@
     onKarinaInboxDone: (callback: (result: KarinaInboxResult) => void) =>
       subscribe<KarinaInboxResult>('karina-inbox-done', callback),
     karinaMessagesPoll: () => call<KarinaMessage[]>('karina_messages_poll'),
+    karinaSmartLines: () => call<KarinaSmartLines>('karina_smart_lines'),
     karinaWeather: () => call<KarinaWeather>('karina_weather'),
     karinaPeek: () => send('karina_peek'),
     karinaWeatherActive: (active: boolean) => send('karina_weather_active', { active }),

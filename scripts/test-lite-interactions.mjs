@@ -21,6 +21,7 @@ let careReceived;
 let fileDropReceived;
 const inboxDrops = [];
 const karinaMessages = [];
+let smartBatch = { generated_at: null, lines: [] };
 let museChatOpens = 0;
 let karinaDrops = 0;
 const weatherHoldCalls = [];
@@ -100,6 +101,7 @@ const api = {
   // are announced once; openMuseChat is only for the clipboard bubble click.
   karinaInboxDrop: async (paths) => { inboxDrops.push(paths); return { copied: paths.length, skipped: 0, names: paths }; },
   karinaMessagesPoll: async () => karinaMessages.splice(0),
+  karinaSmartLines: async () => smartBatch,
   openMuseChat: () => { museChatOpens++; },
   karinaWeather: async () => ({ condition: 'rain', temp_c: 20 }),
   karinaWeatherActive: active => { weatherHoldCalls.push(active); },
@@ -1304,3 +1306,117 @@ frame(clock += 6000);
 assert.equal(shyState().shy, null, 'watchdog force-restores a stuck hide');
 assert.ok(!browser.__petError, browser.__petError);
 console.log('Shy hide: per-edge slide/clip, taskbar, ground cover-face, cancels: passed');
+
+// ---------- Karina smart lines: batch pool ----------
+// Karina writes a batch a few times a day; the pet draws locally —
+// proactively every few minutes and on pats — without repeating until
+// the pool reshuffles. Stale batches and the toggle fall back to the
+// fixed pool, and night is quiet.
+config({ ...quiet });
+perchEdgeReceived('none');
+frame(clock += 4000); // shy watchdog long past, hide fully over
+const noon = new Date(); noon.setHours(12, 0, 0, 0);
+wallClock = noon.getTime();
+smartBatch = {
+  generated_at: new Date(wallClock - 60_000).toISOString(),
+  lines: [
+    { text: '主动一：今天一起装了桌宠', kind: 'proactive' },
+    { text: '主动二：MBC 今晚见', kind: 'proactive' },
+    { text: '摸头智能句', kind: 'pet' },
+    { text: '双击智能句', kind: 'double' },
+    { text: '长按智能句', kind: 'longpress' },
+    { text: '深夜限定句', kind: 'proactive', hours: [23, 24] },
+    { text: '长'.repeat(80), kind: 'any' },
+  ],
+};
+intervals[0](); // loads the batch
+await tick();
+clock += 40 * 60_000; // past any night/busy deferral and the 4-7 minute interval
+intervals[0]();
+await tick();
+clock += 3 * 60_000; // batch load lands, retry speaks
+intervals[0]();
+await tick();
+const proactiveSeen = new Set([speech.textContent]);
+assert.match(speech.textContent, /^主动[一二]：|长{60}$/,
+  'proactive smart line speaks in daytime');
+assert.ok(speech.textContent.length <= 60, 'smart lines truncate to 60 chars');
+frame(clock += 6000); // bubble expires
+clock += 8 * 60_000;
+intervals[0]();
+await tick();
+assert.ok(!proactiveSeen.has(speech.textContent),
+  'proactive lines do not repeat before the pool reshuffles');
+proactiveSeen.add(speech.textContent);
+frame(clock += 6000);
+clock += 8 * 60_000;
+intervals[0]();
+await tick();
+assert.ok(!proactiveSeen.has(speech.textContent),
+  'third proactive draw is the last fresh one (hours window respected)');
+frame(clock += 6000);
+
+// Pats draw their own kind first.
+clock += 400;
+tap(150, 175);
+frame(clock += 6000); // an affinity level-up line may answer the first poke
+tap(150, 175);
+assert.equal(speech.textContent, '摸头智能句', 'poke draws the pet smart line');
+clock += 400;
+tap(150, 175);
+clock += 100;
+tap(150, 175);
+assert.equal(speech.textContent, '双击智能句', 'double tap draws the double smart line');
+clock += 400;
+canvasEvents.get('mousedown')({ button: 0, offsetX: 150, offsetY: 175, screenX: 100, screenY: 100 });
+frame(clock += 800);
+assert.equal(speech.textContent, '长按智能句', 'long press draws the longpress smart line');
+windowEvents.get('mouseup')();
+frame(clock += 3000);
+
+// Toggle off: clicks fall back to the fixed pool, no proactive chat.
+config({ ...quiet, karinaSmartReply: false });
+clock += 400;
+tap(150, 175);
+assert.notEqual(speech.textContent, '摸头智能句', 'toggle off: fixed pool answers');
+speech.hidden = true;
+clock += 40 * 60_000;
+intervals[0]();
+await tick();
+assert.equal(speech.hidden, true, 'toggle off: no proactive smart line');
+config({ ...quiet, karinaSmartReply: true });
+
+// Expired batch (>48 h): everything falls back, nothing errors.
+smartBatch = {
+  generated_at: new Date(wallClock - 49 * 60 * 60_000).toISOString(),
+  lines: [{ text: '过期智能句', kind: 'pet' }, { text: '过期主动句', kind: 'proactive' }],
+};
+clock += 11 * 60_000; // past the 10-minute reload
+intervals[0]();
+await tick();
+clock += 400;
+tap(150, 175);
+assert.notEqual(speech.textContent, '过期智能句', 'expired batch falls back to fixed pool');
+speech.hidden = true;
+clock += 40 * 60_000;
+intervals[0]();
+await tick();
+assert.notEqual(speech.textContent, '过期主动句', 'expired batch: no proactive smart line');
+
+// Night: a fresh batch stays quiet after 23:30.
+smartBatch = {
+  generated_at: new Date(wallClock - 60_000).toISOString(),
+  lines: [{ text: '夜间不该说', kind: 'proactive' }],
+};
+const night = new Date(); night.setHours(23, 45, 0, 0);
+wallClock = night.getTime();
+clock += 11 * 60_000;
+intervals[0]();
+await tick();
+speech.hidden = true;
+clock += 40 * 60_000;
+intervals[0]();
+await tick();
+assert.equal(speech.hidden, true, 'no proactive smart line at night');
+assert.ok(!browser.__petError, browser.__petError);
+console.log('Karina smart lines: pool/no-repeat/expiry/night/toggle: passed');

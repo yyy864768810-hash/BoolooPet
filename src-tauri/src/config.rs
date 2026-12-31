@@ -79,6 +79,9 @@ pub fn defaults() -> Value {
         "fileDropReactions": true,
         "fileDropInboxEnabled": true,
         // Activity-watch cheers/prompts (karina.rs), each switchable on its own.
+        // Karina's batch-written contextual lines (karina.rs
+        // `smart-lines.json`); off means the fixed line pool only.
+        "karinaSmartReply": true,
         "typingCheerEnabled": true,
         "clipboardPromptEnabled": true,
         "idleKnockEnabled": true,
@@ -677,7 +680,7 @@ mod tests {
 
         // The new activity/inbox toggles ship default-on.
         let shipped = defaults();
-        for key in ["typingCheerEnabled", "clipboardPromptEnabled", "idleKnockEnabled", "fileDropInboxEnabled"] {
+        for key in ["typingCheerEnabled", "clipboardPromptEnabled", "idleKnockEnabled", "fileDropInboxEnabled", "karinaSmartReply"] {
             assert_eq!(shipped[key], true, "{key} defaults on");
         }
         assert_eq!(shipped["updateAutoCheck"], false);

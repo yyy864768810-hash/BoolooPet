@@ -23,6 +23,9 @@ const INBOX_DIR: &str = "Karina收件箱";
 const MESSAGES_FILE: &str = "messages.json";
 /// The weather file Karina refreshes in the inbox (Changsha, Yunny's city).
 const WEATHER_FILE: &str = "weather.json";
+/// A batch of contextual lines Karina writes a few times a day; the pet
+/// draws from it locally instead of asking per pat (token-cheap).
+const SMART_LINES_FILE: &str = "smart-lines.json";
 /// Weather older than this is stale and the seasonal guess takes over.
 const WEATHER_MAX_AGE_SECS: i64 = 6 * 60 * 60;
 /// One dropped file may be at most this large; bigger is skipped, not copied.
@@ -66,6 +69,7 @@ fn is_reserved_name(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     lower == MESSAGES_FILE
         || lower == WEATHER_FILE
+        || lower == SMART_LINES_FILE
         || lower.starts_with("messages.consumed-")
         || lower.starts_with("messages.bad-")
         || lower.starts_with(".karina-inbox-")
@@ -468,6 +472,88 @@ pub fn karina_messages_poll(app: AppHandle) -> Vec<Value> {
 }
 
 // ============================================================================
+// Smart lines — Karina writes a batch of contextual lines (his day, his
+// songs) to `smart-lines.json` a few times a day; the pet draws from the
+// batch locally, proactively every few minutes and on pats, instead of
+// asking per gesture. Format:
+// `{generated_at, lines:[{text, kind, hours?}]}` with kind one of
+// proactive|pet|double|longpress|any and optional hours [start, end).
+// A missing, malformed or stale (>48 h) batch reads as no lines at all:
+// the fixed pool takes over and nothing ever errors at Yunny.
+// ============================================================================
+
+const SMART_LINE_KINDS: [&str; 5] = ["proactive", "pet", "double", "longpress", "any"];
+/// A batch older than this is about a day that is over.
+const SMART_LINES_MAX_AGE_SECS: i64 = 48 * 60 * 60;
+/// One batch is a day or two of chatter, not a novel.
+const MAX_SMART_LINES: usize = 200;
+/// Bubble-sized: longer lines are truncated pet-side as well.
+const MAX_SMART_LINE_CHARS: usize = 60;
+
+/// Validate a smart-lines batch against `now` (epoch seconds). Returns
+/// `{generated_at, lines}` with only well-formed lines, or an empty batch
+/// for junk / stale input.
+fn parse_smart_lines(raw: &str, now: i64) -> Value {
+    let empty = json!({ "generated_at": null, "lines": [] });
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return empty;
+    };
+    let Some(generated_at) = parsed.get("generated_at").and_then(Value::as_str) else {
+        return empty;
+    };
+    let Some(generated) = parse_iso_epoch(generated_at) else {
+        return empty;
+    };
+    let age = now - generated;
+    if !(-3600..=SMART_LINES_MAX_AGE_SECS).contains(&age) {
+        return empty;
+    }
+    let Some(items) = parsed.get("lines").and_then(Value::as_array) else {
+        return empty;
+    };
+    let lines: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let text = item.get("text")?.as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|kind| SMART_LINE_KINDS.contains(kind))
+                .unwrap_or("any");
+            let text: String = text.chars().take(MAX_SMART_LINE_CHARS).collect();
+            let mut line = json!({ "text": text, "kind": kind });
+            if let Some(hours) = item.get("hours").and_then(Value::as_array) {
+                let bounds: Vec<u64> = hours.iter().filter_map(Value::as_u64).collect();
+                if bounds.len() == 2 && bounds[0] < bounds[1] && bounds[1] <= 24 {
+                    line["hours"] = json!([bounds[0], bounds[1]]);
+                }
+            }
+            Some(line)
+        })
+        .take(MAX_SMART_LINES)
+        .collect();
+    json!({ "generated_at": generated_at, "lines": lines })
+}
+
+/// The current smart-lines batch, or an empty one. Never an error.
+#[tauri::command]
+pub fn karina_smart_lines(app: AppHandle) -> Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(dir) = inbox_dir(&app) {
+        if let Ok(raw) = fs::read_to_string(dir.join(SMART_LINES_FILE)) {
+            return parse_smart_lines(&raw, now);
+        }
+    }
+    json!({ "generated_at": null, "lines": [] })
+}
+
+// ============================================================================
 // Weather — Karina writes Changsha's weather to `weather.json` in the inbox
 // (`{"condition":"rain|snow|wind|thunder|sunny|cloudy","temp_c":n,
 // "updated_at":"ISO"}`); the pet reads it when a weather moment starts and
@@ -615,7 +701,10 @@ mod tests {
         );
         // Reserved names are reserved in any casing (C22), even when the
         // protocol file does not exist yet.
-        for reserved in ["messages.json", "Messages.JSON", "WEATHER.json", "Weather.Json"] {
+        for reserved in [
+            "messages.json", "Messages.JSON", "WEATHER.json", "Weather.Json",
+            "smart-lines.json", "Smart-Lines.JSON", "SMART-LINES.json",
+        ] {
             assert!(is_reserved_name(reserved), "{reserved} is reserved");
             assert_ne!(
                 unique_destination(&dir, reserved, 42),
@@ -625,6 +714,7 @@ mod tests {
         }
         assert!(!is_reserved_name("messages2.json"));
         assert!(!is_reserved_name("weather.png"));
+        assert!(!is_reserved_name("smart-lines2.json"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -775,6 +865,50 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&source_dir);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    /// Smart lines: a fresh batch parses with kinds/hours validated and
+    /// text truncated; stale, future-dated and junk batches read empty.
+    #[test]
+    fn smart_lines_parse_fresh_and_reject_stale_or_junk() {
+        let now = parse_iso_epoch("2026-12-31T19:00:00+08:00").unwrap();
+        let long = "好".repeat(80);
+        let raw = format!(
+            r#"{{"generated_at":"2026-12-31T18:00:00+08:00","lines":[
+                {{"text":"今天一起装了桌宠","kind":"proactive"}},
+                {{"text":"摸头啦","kind":"pet","hours":[8,23]}},
+                {{"text":"{long}","kind":"double"}},
+                {{"text":"坏 kind 读作 any","kind":"shy"}},
+                {{"text":"坏 hours 丢弃","kind":"any","hours":[23,8]}},
+                {{"text":"  ","kind":"pet"}},
+                {{"kind":"pet"}},
+                42
+            ]}}"#
+        );
+        let batch = parse_smart_lines(&raw, now);
+        let lines = batch["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["kind"], "proactive");
+        assert_eq!(lines[1]["hours"], json!([8, 23]));
+        assert_eq!(lines[2]["text"].as_str().unwrap().chars().count(), 60);
+        assert_eq!(lines[3]["kind"], "any");
+        assert!(lines[4].get("hours").is_none());
+
+        // 49 hours old: expired. Two hours in the future: not trusted.
+        for generated_at in ["2026-12-29T18:00:00+08:00", "2026-12-31T21:00:00+08:00"] {
+            let stale = format!(
+                r#"{{"generated_at":"{generated_at}","lines":[{{"text":"旧话","kind":"any"}}]}}"#
+            );
+            assert!(
+                parse_smart_lines(&stale, now)["lines"].as_array().unwrap().is_empty(),
+                "{generated_at} must read empty"
+            );
+        }
+        // Junk never errors, just reads empty.
+        for junk in ["not json", "{}", r#"{"generated_at":"x","lines":[]}"#,
+                     r#"{"generated_at":"2026-12-31T18:00:00+08:00"}"#] {
+            assert!(parse_smart_lines(junk, now)["lines"].as_array().unwrap().is_empty());
+        }
     }
 
     #[test]

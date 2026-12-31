@@ -36,6 +36,7 @@
   const customOutline = $<HTMLInputElement>('custom-outline');
   const fileDropReactions = $<HTMLInputElement>('file-drop-reactions');
   const fileDropInbox = $<HTMLInputElement>('file-drop-inbox');
+  const karinaSmartReply = $<HTMLInputElement>('karina-smart-reply');
   const typingCheer = $<HTMLInputElement>('typing-cheer');
   const clipboardPrompt = $<HTMLInputElement>('clipboard-prompt');
   const idleKnock = $<HTMLInputElement>('idle-knock');
@@ -1013,6 +1014,7 @@
     customOutline.checked = cfg.customOutline === true;
     fileDropReactions.checked = cfg.fileDropReactions !== false;
     fileDropInbox.checked = cfg.fileDropInboxEnabled !== false;
+    karinaSmartReply.checked = cfg.karinaSmartReply !== false;
     typingCheer.checked = cfg.typingCheerEnabled !== false;
     clipboardPrompt.checked = cfg.clipboardPromptEnabled !== false;
     idleKnock.checked = cfg.idleKnockEnabled !== false;
@@ -1178,6 +1180,7 @@
   customOutline.addEventListener('change', () => void window.api.setConfig({ customOutline: customOutline.checked }));
   fileDropReactions.addEventListener('change', () => void window.api.setConfig({ fileDropReactions: fileDropReactions.checked }));
   fileDropInbox.addEventListener('change', () => void window.api.setConfig({ fileDropInboxEnabled: fileDropInbox.checked }));
+  karinaSmartReply.addEventListener('change', () => void window.api.setConfig({ karinaSmartReply: karinaSmartReply.checked }));
   typingCheer.addEventListener('change', () => void window.api.setConfig({ typingCheerEnabled: typingCheer.checked }));
   clipboardPrompt.addEventListener('change', () => void window.api.setConfig({ clipboardPromptEnabled: clipboardPrompt.checked }));
   idleKnock.addEventListener('change', () => void window.api.setConfig({ idleKnockEnabled: idleKnock.checked }));
