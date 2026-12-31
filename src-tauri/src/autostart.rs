@@ -1,8 +1,5 @@
 //! Keep an enabled login-start preference when the product name changes.
 
-#[cfg(not(debug_assertions))]
-use tauri_plugin_autostart::ManagerExt;
-
 // Only remove the previous entry after the replacement was successfully written.
 // A disabled preference must never be turned on by a brand change.
 #[cfg(any(not(debug_assertions), test))]
