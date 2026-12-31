@@ -2,8 +2,14 @@
 // Perching — the pet drapes itself over the foreground window's edges
 // (Windows only).
 //
-// A background thread polls the foreground window twice a second while
-// `perchOnWindow` is on. A pack that declares `perch-top` / `perch-bottom` /
+// A background thread polls the foreground window while `perchOnWindow`
+// is on (400 ms idle perch poll; finer while crawling / on a ground /
+// dragging). While she is perched on a window edge or standing on a
+// window-top ground, a dedicated glue thread additionally rides that
+// window frame-by-frame — a WinEventHook on EVENT_OBJECT_LOCATIONCHANGE
+// plus an 8 ms poll fallback — so dragging the window carries her in
+// the same instant, visually stuck to it, instead of her catching up
+// at the next perch tick (Yunny: 粘在上面，跟着一起移动). A pack that declares `perch-top` / `perch-bottom` /
 // `perch-side` animations gets the full treatment: the pet picks one of the
 // window's four edges, crawls there in its walk pose, and drapes over the
 // edge (belly on the top edge, head and paws over the bottom edge, half a
@@ -429,6 +435,13 @@ struct PerchState {
     /// The move left her edge unusable (maximized top, off-screen side):
     /// re-perch once the window settles.
     reperch_after_move: bool,
+    /// The window she is physically perched on (set when a perch/snap
+    /// crawl settles), for the glue thread. Distinct from `last`: a
+    /// window-edge snap may perch her on a window that is not the
+    /// foreground one `last` tracks, and she must still ride it.
+    perch_hwnd: Option<isize>,
+    /// Glue-thread move counter last adopted by `sync_glue`.
+    glue_seen_moves: u64,
     rng: u64,
 }
 
@@ -468,6 +481,8 @@ impl PerchState {
             weather_deferred: false,
             window_moving_until: None,
             reperch_after_move: false,
+            perch_hwnd: None,
+            glue_seen_moves: 0,
             rng: seed | 1,
         }
     }
@@ -536,6 +551,8 @@ fn clear_preview_shadow(app: &AppHandle, state: &mut PerchState) {
 }
 
 pub fn spawn_perch(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    spawn_glue_threads(app);
     let handle = app.clone();
     std::thread::spawn(move || {
         let mut state = PerchState::new();
@@ -661,6 +678,7 @@ fn apply_reset(app: &AppHandle, state: &mut PerchState) {
     state.weather_deferred = false;
     state.window_moving_until = None;
     state.reperch_after_move = false;
+    state.perch_hwnd = None;
     emit_edge(app, "none");
 }
 
@@ -754,10 +772,16 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    // Adopt any frame-by-frame glue moves before deciding anything, so
+    // `placed` / rects / move debounce reflect where she actually is.
+    #[cfg(target_os = "windows")]
+    sync_glue(app, state, dragging);
     if reconcile_hidden(app, state, hide_until > now_secs, fullscreen_hidden) {
         // Hiding interrupts a crawl; ground/descend simply pause and are
         // revalidated when she comes back.
         cancel_crawl(app, state, Mode::Perch);
+        #[cfg(target_os = "windows")]
+        publish_glue(app, state);
         return;
     }
     if !enabled && !peek_pending() && state.peek_until.is_none()
@@ -791,6 +815,11 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         state.next_switch = None;
         state.ground = None;
         state.descend = None;
+        state.perch_hwnd = None;
+        // A hand on her detaches the glue at once: it must never fight
+        // the drag, even if the window she was on also moves.
+        #[cfg(target_os = "windows")]
+        publish_glue(app, state);
         #[cfg(target_os = "windows")]
         drag_watch(app, state);
         return;
@@ -849,10 +878,12 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
             state.weather_deferred = false;
         }
         state.weather_held = held;
-        if active_tick(app, state, enabled) {
-            return;
+        if !active_tick(app, state, enabled) {
+            perch_windows(app, state, enabled);
         }
-        perch_windows(app, state, enabled);
+        // Publish the attachment she settled into this tick (perch edge /
+        // window ground / nothing) for the glue thread.
+        publish_glue(app, state);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (state, enabled);
@@ -919,6 +950,28 @@ mod win32 {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Msg {
+        pub hwnd: Hwnd,
+        pub message: u32,
+        pub w_param: usize,
+        pub l_param: isize,
+        pub time: u32,
+        pub pt: Point,
+        pub private: u32,
+    }
+
+    pub type WinEventProc = unsafe extern "system" fn(
+        hook: Hwnd,
+        event: u32,
+        hwnd: Hwnd,
+        id_object: i32,
+        id_child: i32,
+        event_thread: u32,
+        event_time_ms: u32,
+    );
+
+    #[repr(C)]
     pub struct MonitorInfo {
         pub cb_size: u32,
         pub monitor: Rect,
@@ -942,6 +995,28 @@ mod win32 {
         pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
         pub fn IsZoomed(hwnd: Hwnd) -> i32;
         pub fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        pub fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        pub fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            module: Hwnd,
+            proc: Option<WinEventProc>,
+            process_id: u32,
+            thread_id: u32,
+            flags: u32,
+        ) -> Hwnd;
+        pub fn UnhookWinEvent(hook: Hwnd) -> i32;
+        pub fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        pub fn TranslateMessage(msg: *const Msg) -> i32;
+        pub fn DispatchMessageW(msg: *const Msg) -> isize;
     }
 
     #[link(name = "dwmapi")]
@@ -972,6 +1047,481 @@ const SHELL_CLASSES: [&str; 11] = [
     "ForegroundStaging",
 ];
 
+
+// ============================================================================
+// Glue thread — frame-by-frame window riding.
+//
+// The perch tick polls at 400 ms (50 ms on a ground), so riding a dragged
+// window from the tick alone meant she caught up in visible jumps after
+// the window moved. Yunny wants her stuck to the window, moving in the
+// same instant. While she is perched on a window edge or standing on a
+// window-top ground, the perch thread publishes that attachment here and
+// a dedicated thread applies the window's rect delta the moment it
+// changes: a WinEventHook on EVENT_OBJECT_LOCATIONCHANGE for instant
+// notification, plus an 8 ms poll as a safety net for windows whose
+// location events are unreliable. Screen-edge perch and the taskbar seat
+// publish no attachment and are unaffected; dragging her detaches at
+// once. The perch tick adopts the glue's placed/rect each tick
+// (`sync_glue`) and re-publishes the attachment (`publish_glue`), so the
+// state machine and the glue never disagree about where she is.
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GlueKind {
+    /// Draped over a window edge (None = sit-on-top, no perch art).
+    Perch(Option<Edge>),
+    /// Standing/walking on a window's top edge.
+    Ground,
+}
+
+#[cfg(target_os = "windows")]
+struct GlueState {
+    pet_hwnd: isize,
+    /// Attached window handle; 0 = detached.
+    hwnd: isize,
+    kind: Option<GlueKind>,
+    /// Last rect of the attached window the glue has accounted for.
+    rect: Option<(i32, i32, i32, i32)>,
+    placed: Option<(i32, i32)>,
+    /// Physical px per logical px of the pet window.
+    s: f64,
+    pet_scale: f64,
+    /// Bumped on every glue-accounted rect change; the perch tick adopts
+    /// placed/rect whenever this moves past `PerchState::glue_seen_moves`.
+    moves: u64,
+    /// A perch move left her edge unusable; adopted as
+    /// `reperch_after_move` by the tick.
+    reperch: bool,
+    /// Ground window stopped being eligible ground: baseline tracked,
+    /// pet not ridden (the ground tick clamps/descends her instead).
+    suspended: bool,
+    moving_until: Option<Instant>,
+}
+
+#[cfg(target_os = "windows")]
+impl GlueState {
+    const fn new() -> Self {
+        Self {
+            pet_hwnd: 0,
+            hwnd: 0,
+            kind: None,
+            rect: None,
+            placed: None,
+            s: 1.0,
+            pet_scale: 1.0,
+            moves: 0,
+            reperch: false,
+            suspended: false,
+            moving_until: None,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+static GLUE: std::sync::Mutex<GlueState> = std::sync::Mutex::new(GlueState::new());
+/// Lock-free mirror of the attached handle for the WinEvent callback,
+/// which fires for every window in the system and must filter cheaply.
+#[cfg(target_os = "windows")]
+static GLUE_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static GLUE_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn glue_lock() -> std::sync::MutexGuard<'static, GlueState> {
+    GLUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Publish (or clear) the glue attachment from the perch state. Called
+/// at the end of every tick and the moment a crawl/descent settles, so
+/// attachment never lags a tick behind where she actually is.
+#[cfg(target_os = "windows")]
+fn publish_glue(app: &AppHandle, state: &PerchState) {
+    let pet = app.get_webview_window("pet");
+    let (pet_hwnd, s) = match &pet {
+        Some(pet) => (
+            pet.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0),
+            pet.outer_size()
+                .map(|size| size.width as f64 / 300.0)
+                .unwrap_or(1.0),
+        ),
+        None => (0, 1.0),
+    };
+    let attach: Option<(isize, GlueKind, Option<(i32, i32, i32, i32)>)> =
+        if state.hidden_applied == Some(true) || is_dragging(app) {
+            None
+        } else {
+            match state.mode {
+                Mode::Perch
+                    if state.screen_perch.is_none()
+                        && state.edge != Some(Edge::Taskbar) =>
+                {
+                    state
+                        .perch_hwnd
+                        .or_else(|| state.last.map(|key| key.0))
+                        .map(|hwnd| {
+                            // Baseline rect: the perch key's rect when it
+                            // is this window (a window that moved during
+                            // the crawl then delta-corrects her on the
+                            // first glue apply), else the live rect.
+                            let rect = if state.last.map(|key| key.0) == Some(hwnd) {
+                                state.last.map(|key| (key.1, key.2, key.3, key.4))
+                            } else {
+                                window_rect_of(hwnd)
+                            };
+                            (hwnd, GlueKind::Perch(state.edge), rect)
+                        })
+                }
+                Mode::Ground => state.ground.as_ref().and_then(|ground| match ground.kind {
+                    GroundKind::Window(hwnd) => Some((
+                        hwnd,
+                        GlueKind::Ground,
+                        ground.rect.or_else(|| window_rect_of(hwnd)),
+                    )),
+                    GroundKind::Taskbar => None,
+                }),
+                _ => None,
+            }
+        };
+    let mut glue = glue_lock();
+    glue.pet_hwnd = pet_hwnd;
+    glue.s = s;
+    glue.pet_scale = pet_scale_of(app);
+    match attach {
+        Some((hwnd, kind, rect)) if pet_hwnd != 0 && state.placed.is_some() => {
+            if glue.hwnd != hwnd || glue.kind != Some(kind) {
+                glue.hwnd = hwnd;
+                glue.kind = Some(kind);
+                glue.rect = rect;
+                glue.placed = state.placed;
+                glue.reperch = false;
+                glue.suspended = false;
+            } else if glue.moves == state.glue_seen_moves {
+                // No glue move since the tick adopted: the state is the
+                // fresher side (ground walking, tick-side riding).
+                glue.placed = state.placed;
+                if !glue.suspended && rect.is_some() {
+                    glue.rect = rect;
+                }
+            }
+            // Glue moved since the tick adopted: its placed/rect are
+            // newer than the state's; leave them for `sync_glue`.
+        }
+        _ => {
+            glue.hwnd = 0;
+            glue.kind = None;
+            glue.rect = None;
+            glue.placed = None;
+            glue.reperch = false;
+            glue.suspended = false;
+        }
+    }
+    GLUE_HWND.store(glue.hwnd, Ordering::SeqCst);
+}
+
+/// Adopt glue moves into the perch state at the start of a tick:
+/// `placed`, the attached window's rect (perch key / ground rect), the
+/// move debounce and any re-perch flag. Also a correction backstop: if
+/// something (a ground walk step computed from a stale position) left
+/// her off the glued spot, put her back — never while a hand or a drop
+/// request owns her placement.
+#[cfg(target_os = "windows")]
+fn sync_glue(app: &AppHandle, state: &mut PerchState, dragging: bool) {
+    let (moves, hwnd, kind, rect, placed, reperch, suspended, moving_until) = {
+        let glue = glue_lock();
+        if glue.moves == state.glue_seen_moves {
+            return;
+        }
+        (
+            glue.moves,
+            glue.hwnd,
+            glue.kind,
+            glue.rect,
+            glue.placed,
+            glue.reperch,
+            glue.suspended,
+            glue.moving_until,
+        )
+    };
+    state.glue_seen_moves = moves;
+    if dragging || drop_pending() {
+        return;
+    }
+    let still_attached = match (state.mode, kind) {
+        (Mode::Perch, Some(GlueKind::Perch(_))) => {
+            state.placed.is_some()
+                && (state.perch_hwnd == Some(hwnd)
+                    || state.last.map(|key| key.0) == Some(hwnd))
+        }
+        (Mode::Ground, Some(GlueKind::Ground)) => state
+            .ground
+            .as_ref()
+            .map(|ground| ground.kind == GroundKind::Window(hwnd))
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !still_attached {
+        return;
+    }
+    if let Some(placed) = placed {
+        state.placed = Some(placed);
+        if !come_pending() {
+            if let Some(pet) = app.get_webview_window("pet") {
+                if let Ok(pos) = pet.outer_position() {
+                    if (pos.x, pos.y) != placed {
+                        let _ = pet.set_position(PhysicalPosition::new(placed.0, placed.1));
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(rect), Some(kind)) = (rect, kind) {
+        match kind {
+            GlueKind::Perch(_) => {
+                if state.last.map(|key| key.0) == Some(hwnd) {
+                    state.last = Some((hwnd, rect.0, rect.1, rect.2, rect.3));
+                }
+            }
+            GlueKind::Ground if !suspended => {
+                if let Some(ground) = state.ground.as_mut() {
+                    ground.rect = Some(rect);
+                    ground.y = rect.1;
+                    let (min_x, max_x) = window_ground_range(rect, pet_s(app));
+                    ground.min_x = min_x;
+                    ground.max_x = max_x;
+                }
+            }
+            // Suspended ground: the ground tick owns the rect/grace
+            // bookkeeping while the window is not eligible ground.
+            GlueKind::Ground => {}
+        }
+    }
+    if reperch {
+        state.reperch_after_move = true;
+        glue_lock().reperch = false;
+    }
+    if let Some(until) = moving_until {
+        if state
+            .window_moving_until
+            .map(|current| current < until)
+            .unwrap_or(true)
+        {
+            state.window_moving_until = Some(until);
+        }
+    }
+}
+
+/// Apply the attached window's rect change, if any, right now: translate
+/// her by the same delta, pinned to her edge line / ground line with her
+/// along-edge spot preserved (resize-proof, same formulas as the tick's
+/// ride). Called from the WinEvent callback and the 8 ms poll; the lock
+/// plus rect comparison make double delivery a no-op.
+#[cfg(target_os = "windows")]
+fn glue_apply() {
+    // A hand on her outranks the glue (publishing detaches on the next
+    // tick; this covers the gap before that tick runs).
+    if let Some(app) = GLUE_APP.get() {
+        if is_dragging(app) {
+            return;
+        }
+    }
+    let mut glue = glue_lock();
+    let (hwnd, kind, placed, old) = match (glue.hwnd, glue.kind, glue.placed, glue.rect) {
+        (hwnd, Some(kind), Some(placed), Some(old)) if hwnd != 0 => {
+            (hwnd, kind, placed, old)
+        }
+        _ => return,
+    };
+    let Some(rect) = window_rect_of(hwnd) else {
+        // Closed/minimized: leave her; perch/ground logic revalidates.
+        return;
+    };
+    if rect == old {
+        return;
+    }
+    let s = glue.s;
+    let work = monitor_rects_of(hwnd).map(|(_, work)| work);
+    glue.moving_until = Some(Instant::now() + Duration::from_millis(450));
+    let new_placed = match kind {
+        GlueKind::Ground => {
+            let eligible = work
+                .map(|work| ground_window_eligible(rect, work, s))
+                .unwrap_or(false);
+            if !eligible {
+                // Maximized / dragged off-screen: track the baseline,
+                // do not ride her into invisibility. The ground tick
+                // clamps her visible and descends her if it settles so.
+                glue.rect = Some(rect);
+                glue.suspended = true;
+                glue.moves += 1;
+                return;
+            }
+            glue.suspended = false;
+            let dx = rect.0 - old.0;
+            let (min_x, max_x) = window_ground_range(rect, s);
+            let anchor_x = safe_clamp_i32(
+                placed.0 + (150.0 * s).round() as i32 + dx,
+                min_x,
+                max_x,
+            );
+            (
+                anchor_x - (150.0 * s).round() as i32,
+                rect.1 - (293.0 * s).round() as i32,
+            )
+        }
+        GlueKind::Perch(edge) => {
+            let (dx, dy) = (rect.0 - old.0, rect.1 - old.1);
+            let (mut x, mut y) = match edge {
+                Some(edge @ (Edge::Top | Edge::Bottom)) => {
+                    let (_, ey) = edge_position(edge, rect, work.unwrap_or(rect), s);
+                    let anchor_x = safe_clamp_i32(
+                        placed.0 + (150.0 * s).round() as i32 + dx,
+                        rect.0 + (80.0 * s).round() as i32,
+                        rect.2 - (80.0 * s).round() as i32,
+                    );
+                    (anchor_x - (150.0 * s).round() as i32, ey)
+                }
+                Some(edge @ (Edge::Left | Edge::Right)) => {
+                    let (ex, _) = edge_position(edge, rect, work.unwrap_or(rect), s);
+                    let anchor_y = safe_clamp_i32(
+                        placed.1 + (210.0 * s).round() as i32 + dy,
+                        rect.1 + (130.0 * s).round() as i32,
+                        rect.3 - (90.0 * s).round() as i32,
+                    );
+                    (ex, anchor_y - (210.0 * s).round() as i32)
+                }
+                _ => (placed.0 + dx, placed.1 + dy),
+            };
+            if let Some(work) = work {
+                let headroom =
+                    (148.0 * glue.pet_scale * 1.1 * 0.56 * s).round() as i32;
+                let edge_unusable = match edge {
+                    Some(Edge::Top) => rect.1 - work.1 < headroom,
+                    Some(Edge::Left) => rect.0 < work.0,
+                    Some(Edge::Right) => rect.2 > work.2,
+                    Some(Edge::Bottom) => rect.3 > work.3,
+                    _ => false,
+                };
+                if edge_unusable {
+                    glue.reperch = true;
+                }
+                // Anchor may sit exactly on a work-area edge (maximized
+                // window's side/bottom), as in the tick's ride.
+                x = safe_clamp_i32(
+                    x,
+                    work.0 - (150.0 * s).round() as i32,
+                    work.2 - (150.0 * s).round() as i32,
+                );
+                y = safe_clamp_i32(
+                    y,
+                    work.1 - (210.0 * s).round() as i32,
+                    work.3 - (210.0 * s).round() as i32,
+                );
+            }
+            (x, y)
+        }
+    };
+    glue.rect = Some(rect);
+    glue.placed = Some(new_placed);
+    glue.moves += 1;
+    if new_placed != placed && glue.pet_hwnd != 0 {
+        // Direct SetWindowPos, no Tauri round-trip: same-frame carry.
+        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER.
+        const FLAGS: u32 = 0x0001 | 0x0004 | 0x0010 | 0x0200;
+        // SAFETY: plain values; the pet handle is published by the perch
+        // thread and the call is a no-op failure if it ever went stale.
+        unsafe {
+            win32::SetWindowPos(
+                glue.pet_hwnd as win32::Hwnd,
+                std::ptr::null_mut(),
+                new_placed.0,
+                new_placed.1,
+                0,
+                0,
+                FLAGS,
+            );
+        }
+    }
+}
+
+/// WinEvent callback (out-of-context: runs on the hook thread's message
+/// loop). Fires for every window system-wide, so filter on the atomic
+/// attached handle before doing any work.
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn glue_win_event(
+    _hook: win32::Hwnd,
+    event: u32,
+    hwnd: win32::Hwnd,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time_ms: u32,
+) {
+    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+    // OBJID_WINDOW = 0, CHILDID_SELF = 0: the top-level window itself,
+    // not a child control or caret inside it.
+    if event == EVENT_OBJECT_LOCATIONCHANGE
+        && id_object == 0
+        && id_child == 0
+        && !hwnd.is_null()
+        && hwnd as isize == GLUE_HWND.load(Ordering::SeqCst)
+    {
+        glue_apply();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_glue_threads(app: &AppHandle) {
+    let _ = GLUE_APP.set(app.clone());
+    // Poll fallback: 8 ms while attached (covers location events some
+    // apps never fire), idle-cheap while detached.
+    std::thread::spawn(|| loop {
+        if GLUE_HWND.load(Ordering::SeqCst) != 0 {
+            glue_apply();
+            std::thread::sleep(Duration::from_millis(8));
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    // WinEvent hook: instant notification, delivered through this
+    // thread's message loop. If the hook cannot be set, the poll above
+    // still carries her at 8 ms granularity.
+    std::thread::spawn(|| {
+        const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+        const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+        const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+        // SAFETY: the callback is a plain fn pointer with no captured
+        // state; out-of-context delivery needs only this message loop.
+        let hook = unsafe {
+            win32::SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                std::ptr::null_mut(),
+                Some(glue_win_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_null() {
+            return;
+        }
+        let mut msg = win32::Msg::default();
+        loop {
+            // SAFETY: `msg` outlives each call.
+            let result =
+                unsafe { win32::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if result <= 0 {
+                break;
+            }
+            unsafe {
+                win32::TranslateMessage(&msg);
+                win32::DispatchMessageW(&msg);
+            }
+        }
+        unsafe { win32::UnhookWinEvent(hook) };
+    });
+}
 
 #[cfg(target_os = "windows")]
 fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
@@ -1398,6 +1948,9 @@ fn start_crawl(
         done,
     });
     state.mode = Mode::Crawl;
+    // Crawling is her own motion: detach the glue from the old window
+    // until she settles (finish_crawl re-attaches).
+    publish_glue(app, state);
     true
 }
 
@@ -1479,6 +2032,7 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
                 }
             }
             state.last = Some(key);
+            state.perch_hwnd = Some(key.0);
             state.edge = Some(edge);
             state.mode = Mode::Perch;
             state.placed = Some(to);
@@ -1498,6 +2052,7 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
         }
         CrawlDone::SitTop { key } => {
             state.last = Some(key);
+            state.perch_hwnd = Some(key.0);
             state.placed = Some(to);
             state.mode = Mode::Perch;
             state.next_switch = None;
@@ -1572,6 +2127,9 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
             state.mode = Mode::Perch;
             state.edge = Some(edge);
             state.placed = Some(to);
+            // Window-edge snap: ride that window even if it is not the
+            // foreground one. Screen-edge snap: no window to ride.
+            state.perch_hwnd = if screen { None } else { hwnd };
             if screen {
                 // Sticky: no timed wander, no window-perch steal.
                 state.screen_perch = Some(edge);
@@ -1611,6 +2169,9 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
             emit_edge(app, "none");
         }
     }
+    // Attach the glue the moment she settles, not at the next tick:
+    // a window dragged within that gap must already carry her.
+    publish_glue(app, state);
 }
 
 /// Window position that puts the pose anchor (logical 150, 210) on `edge`,
@@ -2336,6 +2897,8 @@ fn start_descend(
     state.mode = Mode::Descend;
     state.ground = None;
     state.crawl = None;
+    // Descending is her own motion: detach the glue from the old window.
+    publish_glue(app, state);
     emit_edge(app, if hop { "hop" } else { "descend" });
 }
 
@@ -2645,7 +3208,9 @@ fn descend_step(app: &AppHandle, state: &mut PerchState) {
                 }
             }
         }
+        state.perch_hwnd = None;
         emit_edge(app, "landed");
+        publish_glue(app, state);
         return;
     }
     let _ = pet.set_position(PhysicalPosition::new(target_x, pos.y + step));
