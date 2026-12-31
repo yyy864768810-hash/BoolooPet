@@ -175,6 +175,7 @@
     karinaMessagesPoll: () => call<KarinaMessage[]>('karina_messages_poll'),
     karinaWeather: () => call<KarinaWeather>('karina_weather'),
     karinaPeek: () => send('karina_peek'),
+    karinaWeatherActive: (active: boolean) => send('karina_weather_active', { active }),
     cursorOffset: () => call<[number, number]>('cursor_offset'),
     openMuseChat: () => send('open_muse_chat'),
     exportDiagnostics: () => call<DiagnosticsResult>('export_diagnostics'),

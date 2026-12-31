@@ -731,6 +731,12 @@ interface PetApi {
   karinaWeather(): Promise<KarinaWeather>;
   /** Move to the foreground window's bottom edge and peek over it. */
   karinaPeek(): void;
+  /**
+   * A weather moment started (`true`) or ended (`false`). While it plays
+   * she stays where she is — no crawling to a newly focused window, no
+   * edge change, no ground stroll — and crawls over once it finishes.
+   */
+  karinaWeatherActive(active: boolean): void;
   /** Cursor offset from the pet window's centre, in logical pixels. */
   cursorOffset(): Promise<[number, number]>;
   /**

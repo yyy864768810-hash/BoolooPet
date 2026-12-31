@@ -66,6 +66,41 @@ pub fn karina_come_here() {
     COME_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// A weather moment is playing in the renderer (Yunny's rule: 天气播完她再
+/// 爬过去). While the hold is up she stays where she is — no foreground-
+/// window follow crawl, no timed edge change, no ground stroll — and the
+/// follow she owes is remembered (`weather_deferred`) and paid the moment
+/// the weather ends. Stored as a unix-ms deadline, not a bare bool, so a
+/// renderer that dies or reloads mid-moment can never strand her: the hold
+/// expires on its own. A moment runs 65–90 s; 120 s covers it with slack.
+static WEATHER_HOLD_UNTIL_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The renderer reports a weather moment starting (`true`) and ending,
+/// naturally or cancelled (`false`).
+#[tauri::command]
+pub fn karina_weather_active(active: bool) {
+    WEATHER_HOLD_UNTIL_MS.store(
+        if active { now_ms() + 120_000 } else { 0 },
+        Ordering::SeqCst,
+    );
+}
+
+fn weather_hold_active() -> bool {
+    WEATHER_HOLD_UNTIL_MS.load(Ordering::SeqCst) > now_ms()
+}
+
+fn clear_weather_hold() {
+    WEATHER_HOLD_UNTIL_MS.store(0, Ordering::SeqCst);
+}
+
 #[tauri::command]
 pub fn karina_hide_temp() {
     let until = std::time::SystemTime::now()
@@ -201,6 +236,18 @@ struct PerchState {
     /// checks while our own window is foreground.
     last_rect: Option<(i32, i32, i32, i32)>,
     last_work: Option<(i32, i32, i32, i32)>,
+    /// The weather hold was up on the previous tick (edge detection).
+    weather_held: bool,
+    /// A follow crawl / edge change came due during the weather and is
+    /// owed the moment it ends.
+    weather_deferred: bool,
+    /// The window she is on is being moved/resized until this instant
+    /// (last rect change + debounce). While it runs she rides the window
+    /// glued to her spot; no edge change, crawl or stroll fires.
+    window_moving_until: Option<Instant>,
+    /// The move left her edge unusable (maximized top, off-screen side):
+    /// re-perch once the window settles.
+    reperch_after_move: bool,
     rng: u64,
 }
 
@@ -230,6 +277,10 @@ impl PerchState {
             hidden_menu: false,
             last_rect: None,
             last_work: None,
+            weather_held: false,
+            weather_deferred: false,
+            window_moving_until: None,
+            reperch_after_move: false,
             rng: seed | 1,
         }
     }
@@ -328,6 +379,8 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
             let _ = pet.show();
         }
         state.last = None;
+        // Coming back re-perches from scratch anyway; no follow is owed.
+        state.weather_deferred = false;
     }
     // A hand on the pet outranks the perch: never move the window mid-drag.
     // While dragging we only watch for an edge dwell (snap preview) and
@@ -337,6 +390,12 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
         .map(|state| state.0.lock().unwrap().is_some())
         .unwrap_or(false);
     if dragging {
+        // A hand on her cancels the weather (the renderer does too) and
+        // with it any follow the weather had deferred: where Yunny puts
+        // her is where she stays.
+        clear_weather_hold();
+        state.weather_held = false;
+        state.weather_deferred = false;
         state.screen_perch = None;
         state.mode = Mode::Manual;
         state.ground = None;
@@ -355,6 +414,24 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
             state.descend = None;
             state.last = None;
         }
+        // The weather just ended (naturally, cancelled, or the hold
+        // expired): if a follow came due while it played, pay it now —
+        // crawl to the current foreground window instead of waiting for
+        // the next timed edge change. A screen-edge perch she was dragged
+        // into is never stolen, weather or not.
+        let held = weather_hold_active();
+        if state.weather_held && !held {
+            if state.weather_deferred && state.screen_perch.is_none() {
+                state.last = None;
+                state.next_switch = Some(Instant::now());
+                if state.mode == Mode::Ground {
+                    state.mode = Mode::Perch;
+                    state.ground = None;
+                }
+            }
+            state.weather_deferred = false;
+        }
+        state.weather_held = held;
         if active_tick(app, state) {
             return;
         }
@@ -576,6 +653,123 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
     }
     state.last_rect = Some((rect.left, rect.top, rect.right, rect.bottom));
     state.last_work = Some((work.left, work.top, work.right, work.bottom));
+    // The same window moved/resized under her: ride it glued to the same
+    // relative spot on her edge. The perch key contains the rect, so
+    // without this every step of Yunny dragging a window read as a window
+    // change and she kept picking a new random edge and crawling after
+    // it — the 乱跑. No edge switch, no crawl, no ground stroll while the
+    // window moves; timers are pushed out past the move. This runs before
+    // the weather hold: riding her own window is staying put, weather or
+    // not. A peek request still outranks it.
+    let move_key: PerchKey = (foreground as isize, rect.left, rect.top, rect.right, rect.bottom);
+    let same_window_moved = state.last.map(|key| key.0) == Some(foreground as isize)
+        && state.last != Some(move_key);
+    if same_window_moved
+        && state.screen_perch.is_none()
+        && !PEEK_REQUESTED.load(Ordering::SeqCst)
+    {
+        state.window_moving_until = Some(Instant::now() + Duration::from_millis(450));
+        if state.mode == Mode::Perch {
+            if let (Some(placed), Some(old)) = (state.placed, state.last) {
+                if let Some(pet) = app.get_webview_window("pet") {
+                    if let Ok(size) = pet.outer_size() {
+                        let s = size.width as f64 / 300.0;
+                        let (dx, dy) = (rect.left - old.1, rect.top - old.2);
+                        let rect_t = (rect.left, rect.top, rect.right, rect.bottom);
+                        let work_t = (work.left, work.top, work.right, work.bottom);
+                        let (mut x, mut y) = match state.edge {
+                            // Keep her place along the edge, pin to the
+                            // edge line itself (resize-proof).
+                            Some(Edge::Top) | Some(Edge::Bottom) => {
+                                let (_, ey) = edge_position(state.edge.unwrap(), rect_t, work_t, s);
+                                let anchor_x = (placed.0 + (150.0 * s).round() as i32 + dx)
+                                    .clamp(rect.left + (80.0 * s).round() as i32, rect.right - (80.0 * s).round() as i32);
+                                (anchor_x - (150.0 * s).round() as i32, ey)
+                            }
+                            Some(Edge::Left) | Some(Edge::Right) => {
+                                let (ex, _) = edge_position(state.edge.unwrap(), rect_t, work_t, s);
+                                let anchor_y = (placed.1 + (210.0 * s).round() as i32 + dy)
+                                    .clamp(rect.top + (130.0 * s).round() as i32, rect.bottom - (90.0 * s).round() as i32);
+                                (ex, anchor_y - (210.0 * s).round() as i32)
+                            }
+                            // Taskbar seat / no perch art: plain ride.
+                            _ => (placed.0 + dx, placed.1 + dy),
+                        };
+                        // Moved partly off-screen or maximized: stay
+                        // visible now, re-perch properly once it settles.
+                        let headroom = (148.0 * pet_scale_of(app) * 1.1 * 0.56 * s).round() as i32;
+                        let edge_unusable = match state.edge {
+                            Some(Edge::Top) => rect.top - work.top < headroom,
+                            Some(Edge::Left) => rect.left < work.left,
+                            Some(Edge::Right) => rect.right > work.right,
+                            Some(Edge::Bottom) => rect.bottom > work.bottom,
+                            _ => false,
+                        };
+                        if edge_unusable {
+                            state.reperch_after_move = true;
+                        }
+                        x = x.clamp(
+                            work.left - (110.0 * s).round() as i32,
+                            work.right - (190.0 * s).round() as i32,
+                        );
+                        y = y.clamp(
+                            work.top - (170.0 * s).round() as i32,
+                            work.bottom - (250.0 * s).round() as i32,
+                        );
+                        let _ = pet.set_position(PhysicalPosition::new(x, y));
+                        state.placed = Some((x, y));
+                    }
+                }
+            }
+            // The timed wander must not fire mid-move or right after it.
+            if let Some(at) = state.next_switch {
+                let soon = Instant::now() + Duration::from_secs(10);
+                if at < soon {
+                    state.next_switch = Some(soon);
+                }
+            }
+        }
+        state.last = Some(move_key);
+        return;
+    }
+    // The move settled but left her edge unusable: re-perch from scratch
+    // on the same window (eligible edges only, as usual). If weather is
+    // playing, the hold below turns this into a deferred follow instead.
+    if state.reperch_after_move
+        && state
+            .window_moving_until
+            .map(|until| Instant::now() >= until)
+            .unwrap_or(true)
+    {
+        state.reperch_after_move = false;
+        state.last = None;
+        state.next_switch = Some(Instant::now());
+    }
+    // Still settling after a move: nothing fires until the debounce ends.
+    if state
+        .window_moving_until
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false)
+        && !PEEK_REQUESTED.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    // Weather playing: she stays where she is until it finishes — no
+    // follow crawl to a newly focused window, no timed edge change.
+    // Remember that a follow is owed so it happens the moment the moment
+    // ends. Fullscreen hiding above still applies, and a peek request
+    // outranks the weather (the renderer cancels it before asking).
+    if weather_hold_active() && !PEEK_REQUESTED.load(Ordering::SeqCst) {
+        let key: PerchKey = (foreground as isize, rect.left, rect.top, rect.right, rect.bottom);
+        let timer_due = state
+            .next_switch
+            .map(|at| Instant::now() >= at)
+            .unwrap_or(false);
+        if state.screen_perch.is_none() && (state.last != Some(key) || timer_due) {
+            state.weather_deferred = true;
+        }
+        return;
+    }
     // A screen-edge perch the user dragged her into is sticky: no window
     // perch / ground wander steals her back. A peek request overrides it.
     // (Fullscreen hiding above still applies.)
@@ -622,6 +816,13 @@ fn perch_windows(app: &AppHandle, state: &mut PerchState, enabled: bool) {
     }
 
     let peek = PEEK_REQUESTED.load(Ordering::SeqCst);
+    if peek {
+        // A peek announcement outranks the weather; the renderer already
+        // cancelled the moment, this just drops any stale hold with it.
+        clear_weather_hold();
+        state.weather_held = false;
+        state.weather_deferred = false;
+    }
     let window_changed = state.last != Some(key);
     let timer_due = state
         .next_switch
@@ -1177,6 +1378,7 @@ fn ground_below(
 /// to the ground below otherwise (or stay put when umbrella landing is off).
 #[cfg(target_os = "windows")]
 fn handle_drop(app: &AppHandle, state: &mut PerchState) {
+    weather_outranked(state);
     let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
@@ -1267,6 +1469,16 @@ fn handle_drop(app: &AppHandle, state: &mut PerchState) {
     start_descend(app, state, kind, ground_y, min_x, max_x, anchor_x, feet_y, s);
 }
 
+/// Drop / come-here / descent all outrank the weather: the renderer
+/// cancels the moment for each, and any stale hold or owed follow goes
+/// with it so nothing yanks her away afterwards.
+#[cfg(target_os = "windows")]
+fn weather_outranked(state: &mut PerchState) {
+    clear_weather_hold();
+    state.weather_held = false;
+    state.weather_deferred = false;
+}
+
 #[cfg(target_os = "windows")]
 fn start_descend(
     app: &AppHandle,
@@ -1279,6 +1491,9 @@ fn start_descend(
     feet_y: i32,
     s: f64,
 ) {
+    // Includes the safety exception: her ground window closing under her
+    // mid-weather floats her to the taskbar, weather or not.
+    weather_outranked(state);
     state.screen_perch = None;
     let hop = ground_y - feet_y < (130.0 * s).round() as i32;
     state.descend = Some(Descend {
@@ -1318,7 +1533,19 @@ fn active_tick(app: &AppHandle, state: &mut PerchState) -> bool {
         }
         state.last_rect = Some(fg.rect);
         state.last_work = Some(fg.work);
-        state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
+        if weather_hold_active() {
+            // On the ground during weather she does not crawl over to a
+            // newly focused window either; remember the follow is owed
+            // (compared by handle, so her own ground window merely moving
+            // does not count) and keep `last` as the pre-weather window
+            // so switching back un-owes it.
+            if state.mode == Mode::Ground {
+                state.weather_deferred =
+                    state.last.map(|key| key.0) != Some(fg.hwnd);
+            }
+        } else {
+            state.last = Some((fg.hwnd, fg.rect.0, fg.rect.1, fg.rect.2, fg.rect.3));
+        }
     }
     if state.hidden_fullscreen {
         state.hidden_fullscreen = false;
@@ -1345,6 +1572,7 @@ fn active_tick(app: &AppHandle, state: &mut PerchState) -> bool {
 #[cfg(target_os = "windows")]
 fn come_here(app: &AppHandle, state: &mut PerchState) {
     use win32::*;
+    weather_outranked(state);
     state.screen_perch = None;
     let Some(pet) = app.get_webview_window("pet") else {
         return;
@@ -1474,16 +1702,23 @@ fn ground_step(app: &AppHandle, state: &mut PerchState) {
         match window_rect_of(hwnd) {
             Some(rect) => {
                 if Some(rect) != ground.rect {
+                    // Ride the moving window at the same relative spot,
+                    // clamped into the (possibly resized) walking range;
+                    // walking pauses until the window settles.
                     let old = ground.rect.unwrap_or(rect);
                     let dx = rect.0 - old.0;
-                    let dy = rect.1 - old.1;
                     ground.rect = Some(rect);
                     ground.y = rect.1;
                     let (min_x, max_x) = window_ground_range(rect, s);
                     ground.min_x = min_x;
                     ground.max_x = max_x;
-                    let _ = pet.set_position(PhysicalPosition::new(pos.x + dx, pos.y + dy));
-                    state.placed = Some((pos.x + dx, pos.y + dy));
+                    let anchor_x = (pos.x + (150.0 * s).round() as i32 + dx).clamp(min_x, max_x);
+                    let x = anchor_x - (150.0 * s).round() as i32;
+                    let y = ground.y - (293.0 * s).round() as i32;
+                    let _ = pet.set_position(PhysicalPosition::new(x, y));
+                    state.placed = Some((x, y));
+                    state.window_moving_until =
+                        Some(Instant::now() + Duration::from_millis(450));
                     return;
                 }
             }
@@ -1511,6 +1746,20 @@ fn ground_step(app: &AppHandle, state: &mut PerchState) {
                 return;
             }
         }
+    }
+    // Weather playing: stay put and finish it — no strolling, no activity
+    // change (sitting/sleeping would cancel the moment), no umbrella jump.
+    // Following her ground window as it moves, and floating to the taskbar
+    // if it closes under her, already happened above: safety over weather.
+    // Same freeze while her ground window is being moved: ride it, do not
+    // walk or change activity until it settles.
+    if weather_hold_active()
+        || state
+            .window_moving_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    {
+        return;
     }
     let anchor_x = pos.x + (150.0 * s).round() as i32;
     // Activity cycle: stroll when the user is quiet, rest while they work.

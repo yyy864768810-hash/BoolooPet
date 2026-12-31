@@ -20,6 +20,7 @@ const inboxDrops = [];
 const karinaMessages = [];
 let museChatOpens = 0;
 let karinaDrops = 0;
+const weatherHoldCalls = [];
 let updateState;
 let frame;
 let lastDraw;
@@ -96,6 +97,7 @@ const api = {
   karinaMessagesPoll: async () => karinaMessages.splice(0),
   openMuseChat: () => { museChatOpens++; },
   karinaWeather: async () => ({ condition: 'rain', temp_c: 20 }),
+  karinaWeatherActive: active => { weatherHoldCalls.push(active); },
   onIdleCheck: callback => { idleCheckReceived = callback; },
   onPerchEdge: callback => { perchEdgeReceived = callback; },
   onKarinaShadow: () => {}, onFileDragHover: () => {},
@@ -810,11 +812,15 @@ const fireIdleWeather = async () => {
 };
 await fireIdleWeather();
 assert.equal(browser.__boolooLiteState().weather, 'rain', 'idle weather should start');
+assert.equal(weatherHoldCalls.at(-1), true,
+  'starting weather must tell Rust to hold her in place until it finishes');
 frame(clock += 16);
 throwDown(400, 400);
 clock += 10; throwMove(430, 400);   // past the drag threshold: held by the scruff
 assert.equal(browser.__boolooLiteState().weather, null,
   'starting a drag must cancel the weather moment at once');
+assert.equal(weatherHoldCalls.at(-1), false,
+  'cancelling weather must release the Rust hold at once');
 const clearsAfterDrag = weatherClears;
 frame(clock += 16);
 assert.ok(weatherClears > clearsAfterDrag, 'the weather overlay is cleared, not left painted');
@@ -871,3 +877,17 @@ perchEdgeReceived('none');
 assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Weather vs perch: no start on side/bottom/crawl, cancel on arrival: passed');
+
+// ---------- weather hold: natural end releases ----------
+// 天气播完她再爬过去: the hold goes up when the moment starts and comes
+// down when it finishes on its own, so Rust can pay the deferred follow.
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, 'rain', 'weather starts for the hold test');
+assert.equal(weatherHoldCalls.at(-1), true, 'hold is up while weather plays');
+frame(clock += 91_000);            // past the longest moment (65-90 s)
+assert.equal(browser.__boolooLiteState().weather, null, 'weather ends on time');
+assert.equal(weatherHoldCalls.at(-1), false,
+  'natural end must release the hold so she can crawl over');
+assert.ok(!browser.__petError, browser.__petError);
+
+console.log('Weather hold: up at start, down at natural end/cancel: passed');

@@ -389,6 +389,7 @@ pub fn run() {
             perch::karina_drop,
             perch::karina_come_here,
             perch::karina_hide_temp,
+            perch::karina_weather_active,
             custom::custom_get,
             custom::custom_pick_preview,
             custom::custom_cutout_preview,

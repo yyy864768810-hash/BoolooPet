@@ -922,7 +922,23 @@
   function cancelWeather() {
     weatherEpoch++;
     weather = null;
+    setWeatherHold(false);
     wctx?.clearRect(0, 0, 300, 300);
+  }
+
+  /**
+   * Tell Rust a weather moment is playing so she stays where she is until
+   * it finishes （天气播完她再爬过去）: no crawling to a newly focused
+   * window, no edge change, no ground stroll mid-moment, and the follow
+   * she owes happens the moment it ends. Deduped, so the many cancel
+   * paths that fire with no moment playing send nothing. The Rust side
+   * also expires the hold on its own, so a reload can never strand her.
+   */
+  let weatherHoldSent = false;
+  function setWeatherHold(active: boolean) {
+    if (weatherHoldSent === active) return;
+    weatherHoldSent = active;
+    window.api.karinaWeatherActive?.(active);
   }
 
   /**
@@ -985,6 +1001,7 @@
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
       lastAt: now, particles: [], spawnCarry: 0,
     };
+    setWeatherHold(true);
     if (liteCurrentLocale() === 'zh' && speech.hidden && !signVisible()) {
       const line = WEATHER_LINES[kind];
       say(temp !== null ? `${line}（现在 ${Math.round(temp)}°C）` : line, 6000);
@@ -1002,7 +1019,13 @@
     // is exempt — the cloud may trail her to a top edge or ground, and
     // arriving at a side/bottom edge cancels in the perch handler.
     if (!perchMoving && weatherBlockedByPerch()) { cancelWeather(); return; }
-    if (now >= weather.until) { weather = null; return; }
+    if (now >= weather.until) {
+      // Finished naturally: release the hold so she crawls over to the
+      // current window right away if a follow came due during the moment.
+      weather = null;
+      setWeatherHold(false);
+      return;
+    }
     const kind = weather.kind;
     const elapsed = (now - weather.startedAt) / 1000;
     const remain = (weather.until - now) / 1000;
@@ -2865,7 +2888,9 @@
       if (config?.updateAutoCheck === false) return;
       void checkForUpdates();
     }, 9000);
-    // One weather moment after every startup, once she has settled.
+    // Clear any weather hold a previous renderer left behind, then one
+    // weather moment after every startup, once she has settled.
+    window.api.karinaWeatherActive?.(false);
     window.setTimeout(() => void startWeather('startup'), 6000);
     scheduleFrame();
   }).catch((error) => {
