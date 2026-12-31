@@ -22,7 +22,10 @@
 // positioning here is just "put that point on the chosen edge" — the art
 // itself decides how much of her hangs on each side. The chosen edge is
 // announced to the renderer as a `perch-edge` event ("top" / "bottom" /
-// "left" / "right" / "none", plus "moving:<dir>" while crawling).
+// "left" / "right" / "none", plus "moving:<dir>" while crawling; a
+// screen side edge — or a window edge flush with the screen — is
+// "screen:left" / "screen:right" so the shy hide slides off-screen
+// instead of behind a window).
 //
 // A pet the user dragged away stays away: the timed edge-switch only fires
 // while she is still where the perch left her, and a foreground-window
@@ -607,6 +610,40 @@ fn emit_edge(app: &AppHandle, name: &str) {
     let _ = app.emit_to("pet", "perch-edge", name);
 }
 
+/// Announce a settled perch edge. A screen side edge is announced as
+/// `screen:left` / `screen:right`: the pose is the same as a window side
+/// edge, but the renderer's shy hide must slide off-screen there instead
+/// of behind a window (behind a screen edge there is no desktop to peek
+/// from). Bottom needs no distinction — screen bottom is the taskbar top
+/// and hides the same way either way.
+fn emit_perch_edge(app: &AppHandle, edge: Edge, screen: bool) {
+    if screen && matches!(edge, Edge::Left | Edge::Right) {
+        emit_edge(app, &format!("screen:{}", edge.name()));
+    } else {
+        emit_edge(app, edge.name());
+    }
+}
+
+/// Is this window side edge effectively the screen edge — flush with the
+/// work area (a maximized window) or so close that peeking from behind
+/// it would be off-screen? Then the shy hide must use the screen-edge
+/// geometry even though she perched on a window.
+fn edge_flush_with_screen(
+    edge: Edge,
+    rect: (i32, i32, i32, i32),
+    work: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    // Physical px of desktop needed outside the edge for the peek (half a
+    // face) to be visible; below that she would hide off-screen.
+    const PEEK_ROOM_PX: i32 = 40;
+    let Some(work) = work else { return false };
+    match edge {
+        Edge::Left => rect.0 - work.0 < PEEK_ROOM_PX,
+        Edge::Right => work.2 - rect.2 < PEEK_ROOM_PX,
+        _ => false,
+    }
+}
+
 /// Discard one-shot requests that sat unconsumed past their TTL (she was
 /// hidden, being dragged, or no eligible window ever appeared). Discarding
 /// clears any snap preview / landing shadow so nothing ghostly stays
@@ -826,6 +863,16 @@ fn tick(app: &AppHandle, state: &mut PerchState) {
     }
     #[cfg(target_os = "windows")]
     {
+        // Her perch window closed/minimized under her: umbrella down to
+        // the taskbar at once (see perch_window_gone_descend). A pending
+        // drop / come-here still outranks it — those place her anyway.
+        // Dragging, fullscreen and menu-hide already returned above, so
+        // this never moves her out of a hand or out of hiding; the
+        // descent itself outranks the weather hold.
+        if !drop_pending() && !come_pending() && perch_window_gone_descend(app, state) {
+            publish_glue(app, state);
+            return;
+        }
         // A newer one-shot request supersedes an in-flight crawl (a peek
         // crawl carrying its own still-pending peek request is exempt).
         if state.crawl.is_some()
@@ -2048,7 +2095,10 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
             } else {
                 state.next_switch = None;
             }
-            emit_edge(app, edge.name());
+            // A maximized (or near-flush) window's side edge is the screen
+            // edge for shy-hide purposes: behind it is off-screen.
+            let flush = edge_flush_with_screen(edge, (key.1, key.2, key.3, key.4), state.last_work);
+            emit_perch_edge(app, edge, flush);
         }
         CrawlDone::SitTop { key } => {
             state.last = Some(key);
@@ -2138,7 +2188,14 @@ fn finish_crawl(app: &AppHandle, state: &mut PerchState, to: (i32, i32), done: C
                 state.screen_perch = None;
                 state.arm_switch();
             }
-            emit_edge(app, edge.name());
+            // A window edge flush with the screen hides like a screen
+            // edge (see edge_flush_with_screen).
+            let flush = !screen
+                && hwnd
+                    .and_then(window_rect_of)
+                    .map(|rect| edge_flush_with_screen(edge, rect, state.last_work))
+                    .unwrap_or(false);
+            emit_perch_edge(app, edge, screen || flush);
         }
         CrawlDone::Come { point } => {
             let s = pet_s(app);
@@ -3450,6 +3507,71 @@ fn ground_step(app: &AppHandle, state: &mut PerchState) {
     state.placed = Some((pos.x + step, y));
 }
 
+/// Does a vanished perch window mean she must float down? Only a real
+/// window-edge perch (or the no-poses sit-on-top, edge None) qualifies:
+/// a screen-edge perch has no window to lose, the taskbar seat sits on
+/// the taskbar itself, and manual placement / ground / crawl / descent
+/// own their own close handling.
+fn perch_gone_applies(
+    mode: Mode,
+    screen_perch: Option<Edge>,
+    edge: Option<Edge>,
+    has_perch_hwnd: bool,
+    window_still_usable: bool,
+) -> bool {
+    mode == Mode::Perch
+        && screen_perch.is_none()
+        && edge != Some(Edge::Taskbar)
+        && has_perch_hwnd
+        && !window_still_usable
+}
+
+/// The window she is perched on closed / minimized / shrank to a sliver:
+/// umbrella-descend to the taskbar top, matching ground mode's close
+/// behaviour. Without this she froze mid-air: perch logic only ever
+/// reacts to an eligible foreground window, so closing her window onto
+/// the desktop (or a shell/tiny/own window) early-returned every tick,
+/// and a non-foreground snap target closing changed nothing at all.
+/// The perch poll is 400 ms, so she starts floating within ~0.4 s.
+/// Returns true when it consumed the tick.
+#[cfg(target_os = "windows")]
+fn perch_window_gone_descend(app: &AppHandle, state: &mut PerchState) -> bool {
+    let usable = state
+        .perch_hwnd
+        .and_then(window_rect_of)
+        .map(|rect| rect.2 - rect.0 >= 320 && rect.3 - rect.1 >= 200)
+        .unwrap_or(false);
+    if !perch_gone_applies(
+        state.mode,
+        state.screen_perch,
+        state.edge,
+        state.perch_hwnd.is_some(),
+        usable,
+    ) {
+        return false;
+    }
+    let Some(pet) = app.get_webview_window("pet") else {
+        return false;
+    };
+    let (Ok(size), Ok(pos)) = (pet.outer_size(), pet.outer_position()) else {
+        return false;
+    };
+    let s = size.width as f64 / 300.0;
+    // A peek perch whose window vanished is over; the bubble still
+    // announces the message from wherever she lands.
+    clear_peek();
+    state.peek_until = None;
+    state.pre_peek = None;
+    state.edge = None;
+    state.perch_hwnd = None;
+    state.last = None;
+    state.fg_candidate = None;
+    state.reperch_after_move = false;
+    state.window_moving_until = None;
+    descend_to_taskbar(app, state, &pet, pos, s, GroundOrigin::Auto);
+    true
+}
+
 /// Float from a ground that vanished / stopped being ground (or an
 /// umbrella jump off its end) down to the taskbar top.
 #[cfg(target_os = "windows")]
@@ -3536,4 +3658,64 @@ fn enter_ground(
             max_x,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perch_window_gone_descends() {
+        // Window-edge perch, window closed/minimized/shrunk: float down.
+        assert!(perch_gone_applies(
+            Mode::Perch,
+            None,
+            Some(Edge::Right),
+            true,
+            false
+        ));
+        // No-poses sit-on-top (edge None) likewise.
+        assert!(perch_gone_applies(Mode::Perch, None, None, true, false));
+        // Window still usable: stay perched.
+        assert!(!perch_gone_applies(
+            Mode::Perch,
+            None,
+            Some(Edge::Right),
+            true,
+            true
+        ));
+        // Screen-edge perch and taskbar seat have no window to lose.
+        assert!(!perch_gone_applies(
+            Mode::Perch,
+            Some(Edge::Left),
+            Some(Edge::Left),
+            false,
+            false
+        ));
+        assert!(!perch_gone_applies(
+            Mode::Perch,
+            None,
+            Some(Edge::Taskbar),
+            true,
+            false
+        ));
+        // Manual placement and other modes are untouched.
+        for mode in [Mode::Manual, Mode::Ground, Mode::Crawl, Mode::Descend] {
+            assert!(!perch_gone_applies(
+                mode,
+                None,
+                Some(Edge::Top),
+                true,
+                false
+            ));
+        }
+        // No perch window recorded (startup): nothing to descend from.
+        assert!(!perch_gone_applies(
+            Mode::Perch,
+            None,
+            Some(Edge::Top),
+            false,
+            false
+        ));
+    }
 }
