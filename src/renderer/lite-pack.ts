@@ -141,8 +141,14 @@ function litePackPerchAnchor(
   return { x: mirrored ? 1 - x : x, y: clamp01(animation?.anchorY, 0.62) };
 }
 
-/** Where a shy hide happens: a perch edge, the taskbar seat, or no frame. */
-type LiteShyMode = LitePerchEdge | 'taskbar' | 'ground';
+/**
+ * Where a shy hide happens: a window perch edge, a screen side edge
+ * (perch.rs announces those as `screen:left` / `screen:right`), the
+ * taskbar seat, or no frame. Window and screen side edges hide in
+ * opposite directions — behind the window is outside it, behind the
+ * screen edge is off-screen — so they are distinct modes.
+ */
+type LiteShyMode = LitePerchEdge | 'screen-left' | 'screen-right' | 'taskbar' | 'ground';
 
 /** Shy-hide timing: slide in, hold, then peek out in two stages. */
 const LITE_SHY_SLIDE_MS = 400;
@@ -170,16 +176,37 @@ function liteShyDepth(elapsedMs: number): number {
 }
 
 /**
- * Slide offset and clip rectangle for a shy hide at `depth`, in the pet
- * window's 300x300 logical canvas. The perch anchor — where perch.rs put
- * the frame edge — is the canvas point (150, 210) for every edge, so the
- * clip line is that edge itself: everything on the window-interior side
- * of it is cut, and she slides towards the outside (down behind a top or
- * bottom edge, sideways out of a side edge) so only ears, eyes and half
- * a face stay on the visible side. Offsets scale with the drawn sprite
- * size, so petScale never changes how much of her peeks out. The pet
- * window itself is glued to the frame by perch.rs, so a window move
- * carries sprite and clip together and the line never drifts.
+ * Slide offset, clip rectangle and mirror for a shy hide at `depth`, in
+ * the pet window's 300x300 logical canvas. The perch anchor — where
+ * perch.rs put the frame edge — is the canvas point (150, 210) for every
+ * edge, so the clip line is that edge itself. `dx` is the final canvas
+ * slide (the caller converts it to draw coordinates for the mirror);
+ * offsets scale with the drawn sprite size, so petScale never changes
+ * how much of her peeks out. The pet window itself is glued to the
+ * frame by perch.rs, so a window move carries sprite and clip together
+ * and the line never drifts.
+ *
+ * Side edges: the perch-side art is drawn peeking from behind a vertical
+ * cut at its anchor — flat cut and gripping hands at the anchor, rounded
+ * hood, face and body on the other side (alpha spans roughly
+ * anchorX-0.02 .. anchorX+0.45 of the frame width). Perched normally she
+ * drapes over the visible face (window interior / on-screen), cut at the
+ * edge. Hiding has to put the rounded side on the peek side and the cut
+ * behind the frame, or all that shows is a flat-severed strip:
+ *
+ * - Window edge: she flips around the edge line to behind the window
+ *   (`mirrored` is the opposite of the perch mirror) and slides towards
+ *   the window interior; the clip keeps only the outside, so half a
+ *   face, one ear and the body side peek around the frame.
+ * - Screen edge: behind the edge is off-screen, so no flip — she slides
+ *   outwards and the clip keeps only the on-screen side. (Clipping the
+ *   outside here, as 0.7.8 did, kept exactly the off-screen part and
+ *   she vanished whole.)
+ *
+ * The slide is sized from the art: at depth 1 the exposed alpha is
+ * about 0.35 of the frame width — one eye and an ear clear of the line,
+ * the other eye, nose and hands behind it. `mirrored: null` keeps the
+ * perch mirror (top/bottom/taskbar/ground never flip).
  *
  * On the ground there is no frame to hide behind: no slide, no clip —
  * the caller plays an in-place cover-face squash instead.
@@ -189,21 +216,34 @@ function liteShyGeometry(
   depth: number,
   width: number,
   height: number,
-): { dx: number; dy: number; clip: { x: number; y: number; w: number; h: number } | null } {
+): {
+  dx: number; dy: number;
+  clip: { x: number; y: number; w: number; h: number } | null;
+  mirrored: boolean | null;
+} {
   const amount = Math.max(0, Math.min(1, Number(depth) || 0));
+  const slide = 0.11 * width * amount;
   switch (mode) {
     case 'top':
     case 'bottom':
       // Duck down behind the edge: ears and eyes stay above the line.
-      return { dx: 0, dy: 0.16 * height * amount, clip: { x: 0, y: 0, w: 300, h: 210 } };
+      return { dx: 0, dy: 0.16 * height * amount, clip: { x: 0, y: 0, w: 300, h: 210 }, mirrored: null };
     case 'taskbar':
       // The seat pose is taller above its anchor; sink a little deeper.
-      return { dx: 0, dy: 0.2 * height * amount, clip: { x: 0, y: 0, w: 300, h: 210 } };
+      return { dx: 0, dy: 0.2 * height * amount, clip: { x: 0, y: 0, w: 300, h: 210 }, mirrored: null };
     case 'left':
-      return { dx: -0.28 * width * amount, dy: 0, clip: { x: 0, y: 0, w: 150, h: 300 } };
+      // Behind the window's left edge: flip, slide right (into the
+      // window), keep only what is left of the line.
+      return { dx: slide, dy: 0, clip: { x: 0, y: 0, w: 150, h: 300 }, mirrored: true };
     case 'right':
-      return { dx: 0.28 * width * amount, dy: 0, clip: { x: 150, y: 0, w: 150, h: 300 } };
+      return { dx: -slide, dy: 0, clip: { x: 150, y: 0, w: 150, h: 300 }, mirrored: false };
+    case 'screen-left':
+      // Behind the screen's left edge is off-screen: slide left, keep
+      // only what is right of the line (on screen).
+      return { dx: -slide, dy: 0, clip: { x: 150, y: 0, w: 150, h: 300 }, mirrored: false };
+    case 'screen-right':
+      return { dx: slide, dy: 0, clip: { x: 0, y: 0, w: 150, h: 300 }, mirrored: true };
     default:
-      return { dx: 0, dy: 0, clip: null };
+      return { dx: 0, dy: 0, clip: null, mirrored: null };
   }
 }

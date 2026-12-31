@@ -2445,8 +2445,10 @@
       // be). Ground/taskbar hides are handled in their own branches below.
       const shyNow = shyActive(now) && state !== 'held' && state !== 'thrown'
         && !dragging && !previewEdge && !descending && !perchMoving;
+      // Screen side edges share the side pose; only the hide geometry
+      // (slide/clip/mirror) differs, and that reads the full mode.
       const shyEdge = shyNow && shy && shy.mode !== 'ground' && shy.mode !== 'taskbar'
-        ? shy.mode : null;
+        ? shy.mode.replace('screen-', '') as LitePerchEdge : null;
       const perchName = shyEdge ? litePackPerchAnimation(definition, shyEdge)
         : previewEdge && dragging
         ? litePackPerchAnimation(definition, previewEdge)
@@ -2524,19 +2526,33 @@
           // breathe around it: a slow rise/fall, a tail-wag sway, a lean
           // towards the cursor, and a squash when patted. The side pose is
           // drawn peeking from the left; the right edge mirrors it.
-          const mirrored = (previewEdge && dragging ? previewEdge : perchEdge) === 'right';
+          const perchMirrored = (previewEdge && dragging ? previewEdge : perchEdge) === 'right';
           const anchor = litePackPerchAnchor(definition, perchName, false);
           const anchorTargetY = 210;
           // Shy hide: slide behind the frame and clip on the edge line
           // itself (the anchor point perch.rs glued to the frame), so the
-          // window interior can never show a sliver of her and the ears
-          // are never severed by a fixed clip. A window move carries the
-          // whole pet window, clip included, in the same frame.
+          // hidden side can never show a sliver of her. A window move
+          // carries the whole pet window, clip included, in the same
+          // frame. On a window side edge she also flips around the edge
+          // line to behind the window (liteShyGeometry says which mirror
+          // the peek needs); the flip is a scaleX through the line over
+          // the first part of the slide, so she slips around the frame
+          // instead of teleporting to its other side, and it only
+          // reverses at the very end of the peek-out. Screen edges keep
+          // the perch mirror and simply slide off-screen.
+          const shyDepth = shyEdge && shy ? liteShyDepth(now - shy.startedAt) : 0;
           const shyGeo = shyEdge && shy
-            ? liteShyGeometry(shyEdge, liteShyDepth(now - shy.startedAt), width, height)
+            ? liteShyGeometry(shy.mode, shyDepth, width, height)
             : null;
+          const targetMirrored = shyGeo?.mirrored ?? perchMirrored;
+          const flipT = shyGeo && targetMirrored !== perchMirrored
+            ? Math.min(1, shyDepth / 0.35) : 1;
+          const mirrorFactor = (perchMirrored ? -1 : 1)
+            + ((targetMirrored ? -1 : 1) - (perchMirrored ? -1 : 1)) * flipT;
           const shiver = shyGeo && shy && now < shy.shiverUntil ? Math.sin(now / 28) * 1.6 : 0;
-          const shyDx = shyGeo ? (mirrored ? -shyGeo.dx : shyGeo.dx) : 0;
+          // geo.dx is the final canvas slide; in draw coordinates the
+          // mirror flips its sign.
+          const shyDx = shyGeo ? (targetMirrored ? -shyGeo.dx : shyGeo.dx) : 0;
           x = 150 - anchor.x * width + shyDx + (shyEdge === 'top' || shyEdge === 'bottom' ? shiver : 0);
           y = anchorTargetY - anchor.y * height + (shyGeo?.dy ?? 0)
             + (shyEdge === 'left' || shyEdge === 'right' ? shiver : 0);
@@ -2593,11 +2609,17 @@
           ctx.rotate(rotation);
           ctx.scale(scaleX, scaleY);
           ctx.translate(-150, -anchorTargetY);
-          if (mirrored) {
-            ctx.translate(300, 0); ctx.scale(-1, 1);
+          if (mirrorFactor !== 1) {
+            // Mirror (or mid-flip squeeze) around the edge line x=150;
+            // factor -1 is the plain right-edge mirror.
+            ctx.translate(150, 0); ctx.scale(mirrorFactor, 1); ctx.translate(-150, 0);
           }
           ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
-          visibleRect = { x: mirrored ? 300 - (x + width) : x, y, w: width, h: height };
+          visibleRect = {
+            x: mirrorFactor >= 0 ? 150 + mirrorFactor * (x - 150)
+              : 150 + mirrorFactor * (x + width - 150),
+            y, w: Math.abs(mirrorFactor) * width, h: height,
+          };
           if (shyGeo?.clip) {
             // Only the exposed part is visible, clickable and bubbled over.
             const clip = shyGeo.clip;
@@ -2993,13 +3015,20 @@
     if (petHidden) cancelShy();
     if (!petHidden) schedulePendingWeather(1000);
   });
-  window.api.onPerchEdge?.((edge) => {
+  window.api.onPerchEdge?.((announced) => {
+    // Screen side edges arrive as `screen:left` / `screen:right`: same
+    // perch pose as the window edge, but a shy hide there slides
+    // off-screen instead of behind a window, so the context keeps the
+    // distinction while everything else reads the plain edge name.
+    const screenSide = announced === 'screen:left' || announced === 'screen:right';
+    const edge = screenSide ? announced.slice('screen:'.length) : announced;
     // Crawl, descent, ground, edge change, hide/fullscreen: any perch
     // state change cancels a shy hide, whose clip belongs to the old
     // frame. (A snap preview only arms during a drag, which already
     // cancelled it at drag start.)
     if (!edge.startsWith('preview:')) cancelShy();
-    if (edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right') shyContext = edge;
+    if (screenSide) shyContext = edge === 'left' ? 'screen-left' : 'screen-right';
+    else if (edge === 'top' || edge === 'bottom' || edge === 'left' || edge === 'right') shyContext = edge;
     else if (edge === 'taskbar') shyContext = 'taskbar';
     else if (!edge.startsWith('preview:') && edge !== 'visible') shyContext = 'ground';
     if (edge === 'hidden' || edge === 'fullscreen') {

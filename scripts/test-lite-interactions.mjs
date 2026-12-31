@@ -1146,21 +1146,28 @@ await tick();
 const rapidPats = () => { for (let i = 0; i < 8; i++) { clock += 120; tap(150, 175); } };
 const shyState = () => browser.__boolooLiteState();
 
-// Left edge: slides left behind the frame, clip on the edge line (x=150),
-// half of her exposed on the outside; the perch pose is kept.
+// Window left edge: she flips around the edge line to behind the window
+// and slides towards the interior; the clip on x=150 keeps only the
+// outside half-face peek. (Draw x drops by the slide because the mirror
+// flips its sign — the final canvas slide is into the window.)
 perchEdgeReceived('left');
 frame(clock += 16);
 const leftNormalDx = lastDraw[5];
 clipRects.length = 0;
+transforms.length = 0;
 rapidPats();
 assert.equal(shyState().shy, 'left', 'rapid pats on the left edge hide behind it');
 assert.equal(speech.textContent, '别摸啦……害羞了，先躲一下。', 'first shy line');
 frame(clock += 400);
 assert.equal(shyState().shyDepth, 1, 'fully tucked after the 0.4 s slide');
-assert.deepEqual(clipRects.at(-1), [0, 0, 150, 300], 'left clip is the edge line');
+assert.deepEqual(clipRects.at(-1), [0, 0, 150, 300], 'left clip keeps the outside of the edge line');
 assert.deepEqual(lastDraw.slice(1, 3), perchSideFrame, 'left shy keeps the side pose');
-assert.ok(lastDraw[5] < leftNormalDx, 'she slides left, out of the window');
+assert.ok(transforms.some(([x]) => x === -1), 'window-left shy flips behind the window');
+assert.ok(Math.abs(lastDraw[5] - (leftNormalDx - 0.11 * lastDraw[7])) < 0.01,
+  'draw slide is the mirrored final slide into the window');
 assert.ok(shyState().bounds.x + shyState().bounds.w <= 150, 'only the exposed part is visible/clickable');
+assert.ok(shyState().bounds.w > 55 && shyState().bounds.w < 90,
+  'exposed bounds are half-face sized, not a strip and not the whole sprite');
 // Tapping the exposed part: shiver + hearts, hide neither ends nor extends.
 clock += 120; tap(100, 175);
 assert.equal(shyState().shy, 'left', 'ear tap does not end the hide');
@@ -1171,22 +1178,61 @@ assert.equal(shyState().shy, null, 'crawling to a new edge cancels the hide');
 perchEdgeReceived('right');
 frame(clock += 16);
 
-// Right edge: mirrored slide, clip on x=150 from the other side.
+// Window right edge: flips to behind the window (perch mirror off),
+// slides towards the interior, clip keeps the outside.
 clipRects.length = 0;
 transforms.length = 0;
 rapidPats();
 assert.equal(shyState().shy, 'right');
 assert.equal(speech.textContent, '呜……要被摸秃了', 'shy lines rotate');
 frame(clock += 400);
-assert.deepEqual(clipRects.at(-1), [150, 0, 150, 300], 'right clip is the edge line');
-assert.ok(transforms.some(([x]) => x === -1), 'right shy mirrors the side pose');
+assert.deepEqual(clipRects.at(-1), [150, 0, 150, 300], 'right clip keeps the outside of the edge line');
+assert.ok(!transforms.some(([x]) => x === -1), 'window-right shy flips behind the window (mirror off)');
 assert.ok(shyState().bounds.x >= 150, 'exposed part is outside the right edge');
+assert.ok(shyState().bounds.w > 55 && shyState().bounds.w < 90,
+  'exposed bounds are half-face sized, not a strip and not the whole sprite');
 // Drag start cancels.
 canvasEvents.get('mousedown')({ button: 0, offsetX: 200, offsetY: 175, screenX: 100, screenY: 100 });
 canvasEvents.get('mousemove')({ button: 0, offsetX: 200, offsetY: 175, screenX: 130, screenY: 100, buttons: 1 });
 assert.equal(shyState().shy, null, 'drag start cancels the hide');
 windowEvents.get('mouseup')();
 await tick();
+
+// Screen left edge: behind it is off-screen, so she keeps the perch
+// mirror, slides left off-screen, and the clip keeps the on-screen
+// side (x>=150) — clipping the outside made her vanish whole in 0.7.8.
+perchEdgeReceived('screen:left');
+frame(clock += 16);
+const screenLeftNormalDx = lastDraw[5];
+clipRects.length = 0;
+transforms.length = 0;
+rapidPats();
+assert.equal(shyState().shy, 'screen-left', 'screen-left context is tracked apart from window-left');
+frame(clock += 400);
+assert.deepEqual(clipRects.at(-1), [150, 0, 150, 300], 'screen-left clip keeps the on-screen side');
+assert.ok(!transforms.some(([x]) => x === -1), 'screen-left shy keeps the perch mirror');
+assert.ok(lastDraw[5] < screenLeftNormalDx, 'she slides left, off-screen');
+assert.ok(shyState().bounds.x >= 150, 'exposed part stays on screen');
+assert.ok(shyState().bounds.w > 55 && shyState().bounds.w < 90,
+  'exposed bounds are half-face sized, not a strip and not the whole sprite');
+
+// Screen right edge: mirrored perch pose slides right off-screen, clip
+// keeps x<=150. Final canvas motion is rightwards even though draw x
+// drops (the mirror flips the slide sign).
+perchEdgeReceived('screen:right');
+frame(clock += 16);
+const screenRightNormalBoundsX = shyState().bounds.x;
+clipRects.length = 0;
+transforms.length = 0;
+rapidPats();
+assert.equal(shyState().shy, 'screen-right');
+frame(clock += 400);
+assert.deepEqual(clipRects.at(-1), [0, 0, 150, 300], 'screen-right clip keeps the on-screen side');
+assert.ok(transforms.some(([x]) => x === -1), 'screen-right shy keeps the perch mirror');
+assert.ok(shyState().bounds.x > screenRightNormalBoundsX, 'final canvas slide is right, off-screen');
+assert.ok(shyState().bounds.x + shyState().bounds.w <= 150, 'exposed part stays on screen');
+assert.ok(shyState().bounds.w > 55 && shyState().bounds.w < 90,
+  'exposed bounds are half-face sized, not a strip and not the whole sprite');
 
 // Top edge: ducks behind the top edge, clip on y=210, top pose kept.
 perchEdgeReceived('top');

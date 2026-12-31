@@ -846,6 +846,40 @@ assert.deepEqual(packJson(packs.litePackPerchAnchor(perchPack, 'perch-side', fal
   { x: 0.3906, y: 0.5312 });
 assert.ok(Math.abs(packs.litePackPerchAnchor(perchPack, 'perch-side', true).x - 0.6094) < 1e-9,
   'the right edge mirrors the side anchor');
+// Shy-hide side geometry at depth 1 (drawn width 162.8, the Karina pack
+// at petScale 1). dx is the final canvas slide: window edges slide
+// towards the window interior with the mirror flipped from the perch
+// (she peeks from behind the window), screen edges slide off-screen
+// with the perch mirror kept, and the clip always keeps the peek side —
+// clipping the off-screen side on a screen edge made her vanish whole.
+{
+  const W = 162.8;
+  const geo = (mode) => packJson(packs.liteShyGeometry(mode, 1, W, W));
+  const winLeft = geo('left');
+  assert.ok(Math.abs(winLeft.dx - 0.11 * W) < 1e-9, 'window-left slides into the window');
+  assert.deepEqual(winLeft.clip, { x: 0, y: 0, w: 150, h: 300 }, 'window-left keeps the outside');
+  assert.equal(winLeft.mirrored, true, 'window-left flips behind the window');
+  const winRight = geo('right');
+  assert.ok(Math.abs(winRight.dx + 0.11 * W) < 1e-9, 'window-right slides into the window');
+  assert.deepEqual(winRight.clip, { x: 150, y: 0, w: 150, h: 300 }, 'window-right keeps the outside');
+  assert.equal(winRight.mirrored, false, 'window-right flips behind the window');
+  const scrLeft = geo('screen-left');
+  assert.ok(Math.abs(scrLeft.dx + 0.11 * W) < 1e-9, 'screen-left slides off-screen');
+  assert.deepEqual(scrLeft.clip, { x: 150, y: 0, w: 150, h: 300 }, 'screen-left keeps the on-screen side');
+  assert.equal(scrLeft.mirrored, false, 'screen-left keeps the perch mirror');
+  const scrRight = geo('screen-right');
+  assert.ok(Math.abs(scrRight.dx - 0.11 * W) < 1e-9, 'screen-right slides off-screen');
+  assert.deepEqual(scrRight.clip, { x: 0, y: 0, w: 150, h: 300 }, 'screen-right keeps the on-screen side');
+  assert.equal(scrRight.mirrored, true, 'screen-right keeps the perch mirror');
+  // Exposed alpha at depth 1: the perch-side art spans frame fractions
+  // 0.366..0.836 with the edge at anchorX 0.3906, so the peek side shows
+  // 0.836-0.3906-0.11 = 0.335 of the width — half a face, not a strip
+  // and not the whole body. All four cases expose the same width.
+  const exposed = (0.836 - 0.3906 - 0.11) * W;
+  assert.ok(exposed > 0.28 * W && exposed < 0.4 * W, 'exposed peek width is half-face sized');
+  assert.equal(geo('top').mirrored, null, 'top shy never flips');
+  assert.equal(geo('ground').clip, null, 'ground shy never clips');
+}
 assert.equal(packs.litePackAnimationName(pack, 'groom'), 'idle', 'a missing action falls back to idling');
 assert.equal(
   packs.litePackAnimationName({ sprite: pack.sprite, animations: { walk: pack.animations.walk } }, 'sleep'),
