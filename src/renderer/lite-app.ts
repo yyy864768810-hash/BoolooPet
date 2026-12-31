@@ -2752,8 +2752,6 @@
     playAction('wave');
     awardAffinity('doubleTap');
     bumpAchievement('doubleTaps');
-    // A double tap is also the door to the real Karina: open the Muse chat.
-    window.api.openMuseChat?.();
     // After the action: starting one clears whatever bubble was on screen.
     say(karinaLine(0.4) ?? liteT('lite.pet.doubleTap'), 2400);
     settleAchievements();

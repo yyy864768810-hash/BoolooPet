@@ -80,7 +80,7 @@ const api = {
   onPetCare: callback => { careReceived = callback; },
   onFileDrop: callback => { fileDropReceived = callback; return () => {}; },
   // Karina's inbox relay: dropped files are handed over, messages she left
-  // are announced once, and a double tap opens the Muse chat.
+  // are announced once; openMuseChat is only for the clipboard bubble click.
   karinaInboxDrop: async (paths) => { inboxDrops.push(paths); return { copied: paths.length, skipped: 0, names: paths }; },
   karinaMessagesPoll: async () => karinaMessages.splice(0),
   openMuseChat: () => { museChatOpens++; },
@@ -282,7 +282,7 @@ clock += 100;
 tap(120, 175);
 assert.match(speech.textContent, /嘿嘿，我也喜欢你！|Jay|GD|BIGBANG|aespa|柳智敏|鼠标|摸|晴天/,
   'two quick taps should be read as affection');
-assert.equal(museChatOpens, 1, 'a double tap should open the Muse chat');
+assert.equal(museChatOpens, 0, 'a double tap must not open the Muse chat');
 assert.equal(hearts.hidden, false, 'a double tap should show hearts');
 assert.equal(browser.__boolooLiteState().action, 'wave', 'a double tap should wave');
 frame(clock += 2600);
