@@ -12,6 +12,7 @@ let wallClock = 0;
 let locale = 'zh';
 let configChanged;
 let actionReceived;
+let idleCheckReceived;
 let careReceived;
 let fileDropReceived;
 const inboxDrops = [];
@@ -40,6 +41,7 @@ const moves = [];
 /** Frames the pet asked for, and the delays it armed — the idle-loop contract. */
 let framesRequested = 0;
 const timeoutDelays = [];
+const timeoutCallbacks = [];
 const canvasEvents = new Map();
 const windowEvents = new Map();
 /** Every pixel the pet window looked up while hit-testing, in backing-store px. */
@@ -68,6 +70,14 @@ const canvas = {
   style: {}, getContext: () => drawing,
   addEventListener: (name, callback) => canvasEvents.set(name, callback),
 };
+let weatherClears = 0;
+const weatherDrawing = {
+  ...drawing,
+  clearRect() { weatherClears++; },
+  fillRect() {}, closePath() {}, lineTo() {}, stroke() {},
+  createRadialGradient: () => ({ addColorStop() {} }),
+};
+const weatherCanvas = { style: {}, width: 0, height: 0, getContext: () => weatherDrawing };
 const api = {
   getConfig: async () => ({ ...currentConfig }),
   getI18n: async () => ({ locale, dict: locale === 'en' ? enDict : zhDict }),
@@ -84,8 +94,12 @@ const api = {
   karinaInboxDrop: async (paths) => { inboxDrops.push(paths); return { copied: paths.length, skipped: 0, names: paths }; },
   karinaMessagesPoll: async () => karinaMessages.splice(0),
   openMuseChat: () => { museChatOpens++; },
+  karinaWeather: async () => ({ condition: 'rain', temp_c: 20 }),
+  onIdleCheck: callback => { idleCheckReceived = callback; },
+  onPerchEdge: () => {}, onKarinaShadow: () => {}, onFileDragHover: () => {},
+  onTypingCheer: () => {}, onWakeGreeting: () => {}, onClipboardLong: () => {},
   setClickThrough() {}, autoMoveStop() {}, autoMoveStart() {},
-  dragBegin() {}, dragMove() {}, dragEnd() {}, karinaDrop() { karinaDrops++; }, onKarinaShadow() { return () => {}; },
+  dragBegin() {}, dragMove() {}, dragEnd() {}, karinaDrop() { karinaDrops++; },
   getWindowPosition: async () => [100, 100],
   getWindowCenterTarget: async () => [810, 294],
   moveWindowTo: async (x, y) => { moves.push([x, y]); },
@@ -116,6 +130,7 @@ const browser = {
   setInterval: callback => { intervals.push(callback); return intervals.length; },
   setTimeout: (callback, delay) => {
     timeoutDelays.push(delay);
+    timeoutCallbacks.push({ callback, delay });
     if (delay === 32) { clock += 125; queueMicrotask(callback); }
     return 1;
   },
@@ -127,7 +142,7 @@ const context = {
     documentElement: {},
     querySelectorAll: () => [],
     getElementById: id => ({
-      'pet-canvas': canvas, 'pet-speech': speech, 'pet-hearts': hearts, 'pet-dream': dream,
+      'pet-canvas': canvas, 'pet-weather': weatherCanvas, 'pet-speech': speech, 'pet-hearts': hearts, 'pet-dream': dream,
       'pet-sign': sign, 'pet-mood': mood,
       'pet-affinity': affinityChip,
     })[id],
@@ -777,3 +792,48 @@ assert.equal(karinaDrops, dropsBefore + 2, 'every drag release is one drop decis
 assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Dropped pet: no throw, Rust decides snap vs umbrella descent: passed');
+
+// ---------- weather vs drag ----------
+// A weather moment (long-idle trigger) must end the moment a drag starts:
+// no cloud over the held pose, no outfit over the snap preview or the
+// perch after release, and no resuming once she is put down. A start that
+// was merely scheduled when the drag began is invalidated too.
+const fireIdleWeather = async () => {
+  timeoutCallbacks.length = 0;
+  idleCheckReceived();
+  const scheduled = timeoutCallbacks.find(t => t.delay === 7000);
+  assert.ok(scheduled, 'the idle knock should schedule a weather moment');
+  scheduled.callback();
+  await tick();
+};
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, 'rain', 'idle weather should start');
+frame(clock += 16);
+throwDown(400, 400);
+clock += 10; throwMove(430, 400);   // past the drag threshold: held by the scruff
+assert.equal(browser.__boolooLiteState().weather, null,
+  'starting a drag must cancel the weather moment at once');
+const clearsAfterDrag = weatherClears;
+frame(clock += 16);
+assert.ok(weatherClears > clearsAfterDrag, 'the weather overlay is cleared, not left painted');
+throwMove(460, 400, 0);             // released: snap-perch or descent, either way no weather
+await tick();
+throwFrames(10);
+assert.equal(browser.__boolooLiteState().weather, null,
+  'weather must not resume after the drop');
+
+// Scheduled but not yet started, then dragged: the pending start dies too.
+timeoutCallbacks.length = 0;
+idleCheckReceived();
+const pending = timeoutCallbacks.find(t => t.delay === 7000);
+throwDown(400, 400);
+clock += 10; throwMove(430, 400);
+throwMove(460, 400, 0);
+await tick();
+pending.callback();
+await tick();
+assert.equal(browser.__boolooLiteState().weather, null,
+  'a weather start scheduled before the drag must not fire after it');
+assert.ok(!browser.__petError, browser.__petError);
+
+console.log('Weather vs drag: drag cancels, drop does not resume: passed');

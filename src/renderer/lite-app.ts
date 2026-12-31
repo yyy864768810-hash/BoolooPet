@@ -182,6 +182,10 @@
     spawnCarry: number;
   } | null = null;
   let weatherStartupTries = 0;
+  /** Bumped whenever a weather moment is cancelled, so a start that was
+   * already scheduled (idle knock, startup retry) or is still awaiting the
+   * backend cannot resurrect the moment after the fact. */
+  let weatherEpoch = 0;
   /** Next time she may hum a line to herself. */
   let nextHumAt = performance.now() + 20 * 60_000;
   let nextDreamAt = 0;
@@ -282,6 +286,7 @@
     customReady: !!custom,
     bounds: visibleRect,
     action: activeAction?.kind ?? null,
+    weather: weather?.kind ?? null,
     // The care loop: hunger (0 = full, 100 = starving) and what is on screen.
     hunger: needs.hunger,
     care: tray ? 'tray' : eating ? 'eating' : toy ? 'toy' : null,
@@ -868,6 +873,7 @@
         const speak = () => say(String(message.text), 6500, message.sign === true);
         if (message.peek) {
           // Crawl to the bottom edge and peek over it first, then speak.
+          cancelWeather();
           window.api.karinaPeek?.();
           window.setTimeout(speak, 1100);
         } else {
@@ -902,15 +908,31 @@
   }
 
   /**
+   * End any weather moment right now and keep it ended: the cloud and its
+   * particles go, the outfit pose goes with them, and pending starts are
+   * invalidated. Dragging her (above all to an edge to snap-perch), a peek
+   * announcement, a descent and sleep all outrank the weather; it may only
+   * come back through its normal startup / long-idle triggers.
+   */
+  function cancelWeather() {
+    weatherEpoch++;
+    weather = null;
+    wctx?.clearRect(0, 0, 300, 300);
+  }
+
+  /**
    * Start a weather moment if she is free to enjoy it. `startup` retries a
    * few times while she settles; the idle trigger just tries once.
    */
   async function startWeather(source: 'startup' | 'idle') {
+    const epoch = weatherEpoch;
     if (weather) return;
     if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
         tray || toy || eating) {
       if (source === 'startup' && weatherStartupTries++ < 5) {
-        window.setTimeout(() => void startWeather('startup'), 20_000);
+        window.setTimeout(() => {
+          if (epoch === weatherEpoch) void startWeather('startup');
+        }, 20_000);
       }
       return;
     }
@@ -926,7 +948,7 @@
       // An older backend without the command: a passing cloud still works.
       console.error('[lite-app] karina weather:', error);
     }
-    if (weather || pressed || dragging || descending || reminderRunning || flight) return;
+    if (epoch !== weatherEpoch || weather || pressed || dragging || descending || reminderRunning || flight) return;
     const now = performance.now();
     weather = {
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
@@ -943,7 +965,7 @@
   function drawWeather(now: number) {
     if (!wctx) return;
     wctx.clearRect(0, 0, 300, 300);
-    if (!weather) return;
+    if (!weather || dragging || previewEdge || descending) return;
     if (now >= weather.until) { weather = null; return; }
     const kind = weather.kind;
     const elapsed = (now - weather.startedAt) / 1000;
@@ -2142,9 +2164,11 @@
       // Carried / airborne outranks a care action the pack may also declare:
       // a wave that started a frame before the grab must not hide the held pose.
       // A file hovering over her gets the reaching (click) pose.
-      // A weather moment dresses her for it (umbrella / scarf / startled),
-      // standing under her little cloud; it ends and the perch pose returns.
+      // A weather moment dresses her for it (umbrella / scarf / startled)
+      // under her little cloud, but the snap-preview and perch poses
+      // outrank the outfit: draped on a frame she stays draped.
       const weatherPose = !action && !eating && !tray && !toy && !reminderRunning
+        && !dragging && !previewEdge && !descending
         ? weatherPoseName(now) : null;
       const wanted = previewEdge && dragging && perchName ? perchName
         : descending ? (litePackAnimation(definition, 'landing') ? 'landing' : 'outfit-umbrella-idle')
@@ -2154,8 +2178,9 @@
         : groundAct === 'stretch' ? 'click'
         : perchMoving ? 'walk'
         : fileHover && !action && !eating ? 'click'
+        : perchName ? perchName
         : weatherPose && litePackAnimation(definition, weatherPose) ? weatherPose
-        : perchName ?? (taskbarSit && !action && !eating && !tray && !toy ? 'sleep'
+        : (taskbarSit && !action && !eating && !tray && !toy ? 'sleep'
         : action ? action.kind : litePackStateName(state));
       // An outfit swaps in its own variant of the pose when the pack
       // declares one (`outfit-scarf-perch-top`, `outfit-scarf-idle`, …);
@@ -2507,6 +2532,7 @@
   });
   window.api.onPetAction((name) => {
     if (name === 'sleep-now') {
+      cancelWeather();
       activity();
       sleepUntil = performance.now() + 10 * 60_000;
       say('好，我睡一会儿……', 3000);
@@ -2525,6 +2551,7 @@
       previewEdge = name === 'top' || name === 'bottom' || name === 'left' || name === 'right'
         ? name : null;
     } else if (edge === 'descend' || edge === 'hop') {
+      cancelWeather();
       descending = true;
       groundAct = null;
       perchEdge = null;
@@ -2590,7 +2617,10 @@
     // A long idle spell also earns a weather moment once the knock has had
     // its say; the idle timer re-arms only after Yunny is active again, so
     // this cannot repeat back to back.
-    window.setTimeout(() => void startWeather('idle'), 7000);
+    const epoch = weatherEpoch;
+    window.setTimeout(() => {
+      if (epoch === weatherEpoch) void startWeather('idle');
+    }, 7000);
   });
   window.api.onWakeGreeting?.(() => {
     if (!config || pressed || dragging || reminderRunning || flight) return;
@@ -2641,7 +2671,7 @@
     sampleDrag(event.screenX, event.screenY);
     if (event.buttons === 0) { release(); return; }
     if (!dragging && Math.hypot(event.screenX - pressAt.x, event.screenY - pressAt.y) > 5) {
-      dragging = true; perchEdge = null; activity(); canvas.style.cursor = 'grabbing';
+      dragging = true; perchEdge = null; cancelWeather(); activity(); canvas.style.cursor = 'grabbing';
       const initialDx = event.screenX - pressAt.x;
       if (Math.abs(initialDx) >= 2) facing = initialDx < 0 ? -1 : 1;
       lastDragScreenX = event.screenX;
