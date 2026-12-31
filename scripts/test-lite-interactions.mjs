@@ -13,6 +13,7 @@ let locale = 'zh';
 let configChanged;
 let actionReceived;
 let idleCheckReceived;
+let perchEdgeReceived;
 let careReceived;
 let fileDropReceived;
 const inboxDrops = [];
@@ -96,7 +97,8 @@ const api = {
   openMuseChat: () => { museChatOpens++; },
   karinaWeather: async () => ({ condition: 'rain', temp_c: 20 }),
   onIdleCheck: callback => { idleCheckReceived = callback; },
-  onPerchEdge: () => {}, onKarinaShadow: () => {}, onFileDragHover: () => {},
+  onPerchEdge: callback => { perchEdgeReceived = callback; },
+  onKarinaShadow: () => {}, onFileDragHover: () => {},
   onTypingCheer: () => {}, onWakeGreeting: () => {}, onClipboardLong: () => {},
   setClickThrough() {}, autoMoveStop() {}, autoMoveStart() {},
   dragBegin() {}, dragMove() {}, dragEnd() {}, karinaDrop() { karinaDrops++; },
@@ -837,3 +839,35 @@ assert.equal(browser.__boolooLiteState().weather, null,
 assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Weather vs drag: drag cancels, drop does not resume: passed');
+
+// ---------- weather vs perch ----------
+// Weather must not start while she is draped on a side/bottom edge or
+// crawling to one (the outfit pose is foot-anchored, the perch pose is
+// edge-anchored: mixing them left her standing half in the frame), and
+// moving into such a perch mid-moment cancels it. A top edge is fine.
+perchEdgeReceived('left');
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, null,
+  'weather must not start while side-perched');
+perchEdgeReceived('moving:right');
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, null,
+  'weather must not start while crawling to an edge');
+perchEdgeReceived('top');
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, 'rain',
+  'weather may start while top-perched');
+perchEdgeReceived('bottom');
+assert.equal(browser.__boolooLiteState().weather, null,
+  'moving into a bottom perch cancels the weather at once');
+perchEdgeReceived('none');
+await fireIdleWeather();
+assert.equal(browser.__boolooLiteState().weather, 'rain',
+  'weather starts again once she is off the edge');
+perchEdgeReceived('taskbar');
+assert.equal(browser.__boolooLiteState().weather, null,
+  'the taskbar seat cancels the weather too');
+perchEdgeReceived('none');
+assert.ok(!browser.__petError, browser.__petError);
+
+console.log('Weather vs perch: no start on side/bottom/crawl, cancel on arrival: passed');

@@ -139,6 +139,9 @@
   let perchEdge: LitePerchEdge | null = null;
   /** Crawling to a new edge: -1 left, 1 right, 0 arrived. */
   let perchMoving: -1 | 0 | 1 = 0;
+  /** When the current crawl began; a crawl takes at most ~1.6 s, so one
+   * still "moving" after 3 s was interrupted and must not freeze her. */
+  let perchMovingSince = 0;
   /** A file drag is hovering over her, waiting to be dropped. */
   let fileHover = false;
   let fileHoverSaid = false;
@@ -287,6 +290,8 @@
     bounds: visibleRect,
     action: activeAction?.kind ?? null,
     weather: weather?.kind ?? null,
+    perchEdge,
+    perchMoving,
     // The care loop: hunger (0 = full, 100 = starving) and what is on screen.
     hunger: needs.hunger,
     care: tray ? 'tray' : eating ? 'eating' : toy ? 'toy' : null,
@@ -921,19 +926,41 @@
   }
 
   /**
+   * Places a weather moment does not fit: draped over a side or bottom
+   * edge (window, screen or taskbar), sunk shy behind the frame, sitting
+   * or sleeping on the ground, or crawling to an edge. The outfit pose is
+   * anchored by her feet while a perch pose is anchored on the edge, so
+   * weather there left her standing half in, half out of the frame,
+   * frozen for the whole moment because the perch state machine already
+   * considered her settled. Standing/walking on a ground plane and
+   * draping over a top edge are fine: pose and cloud both fit.
+   */
+  function weatherBlockedByPerch() {
+    return perchMoving !== 0 || taskbarSit || performance.now() < shyUntil
+      || perchEdge === 'left' || perchEdge === 'right' || perchEdge === 'bottom'
+      || groundAct === 'sit' || groundAct === 'sleep';
+  }
+
+  /**
    * Start a weather moment if she is free to enjoy it. `startup` retries a
    * few times while she settles; the idle trigger just tries once.
    */
   async function startWeather(source: 'startup' | 'idle') {
     const epoch = weatherEpoch;
     if (weather) return;
-    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
-        tray || toy || eating) {
+    // The startup moment is owed once, so it retries on its slow cadence
+    // while she is busy or somewhere weather does not fit; the idle
+    // trigger simply skips — never queued to fire the moment she perches.
+    const retryStartup = () => {
       if (source === 'startup' && weatherStartupTries++ < 5) {
         window.setTimeout(() => {
           if (epoch === weatherEpoch) void startWeather('startup');
         }, 20_000);
       }
+    };
+    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
+        tray || toy || eating || weatherBlockedByPerch()) {
+      retryStartup();
       return;
     }
     let kind: WeatherKind = 'cloudy';
@@ -948,7 +975,11 @@
       // An older backend without the command: a passing cloud still works.
       console.error('[lite-app] karina weather:', error);
     }
-    if (epoch !== weatherEpoch || weather || pressed || dragging || descending || reminderRunning || flight) return;
+    if (epoch !== weatherEpoch || weather || pressed || dragging || descending || reminderRunning || flight ||
+        weatherBlockedByPerch()) {
+      retryStartup();
+      return;
+    }
     const now = performance.now();
     weather = {
       kind, startedAt: now, until: now + 65_000 + Math.random() * 25_000,
@@ -966,6 +997,11 @@
     if (!wctx) return;
     wctx.clearRect(0, 0, 300, 300);
     if (!weather || dragging || previewEdge || descending) return;
+    // Watchdog: however she got there, weather never plays while she is
+    // draped on a side/bottom edge or sitting/sleeping it out. Crawling
+    // is exempt — the cloud may trail her to a top edge or ground, and
+    // arriving at a side/bottom edge cancels in the perch handler.
+    if (!perchMoving && weatherBlockedByPerch()) { cancelWeather(); return; }
     if (now >= weather.until) { weather = null; return; }
     const kind = weather.kind;
     const elapsed = (now - weather.startedAt) / 1000;
@@ -2168,7 +2204,7 @@
       // under her little cloud, but the snap-preview and perch poses
       // outrank the outfit: draped on a frame she stays draped.
       const weatherPose = !action && !eating && !tray && !toy && !reminderRunning
-        && !dragging && !previewEdge && !descending
+        && !dragging && !previewEdge && !descending && !weatherBlockedByPerch()
         ? weatherPoseName(now) : null;
       const wanted = previewEdge && dragging && perchName ? perchName
         : descending ? (litePackAnimation(definition, 'landing') ? 'landing' : 'outfit-umbrella-idle')
@@ -2411,6 +2447,11 @@
     framePending = false;
     wakeTimer = null;
     try {
+      // Self-heal an interrupted crawl: perch.rs crawls for at most
+      // ~1.6 s and always announces arrival, so a "moving" older than
+      // 3 s lost its arrival event — settle into the perch/idle pose
+      // instead of walking in place at the edge forever.
+      if (perchMoving && now - perchMovingSince > 3000) perchMoving = 0;
       checkLongPress(now);
       checkCare(now);
       update(now);
@@ -2544,6 +2585,7 @@
   window.api.onPerchEdge?.((edge) => {
     if (edge.startsWith('moving:')) {
       perchMoving = edge.endsWith('left') ? -1 : 1;
+      perchMovingSince = performance.now();
       facing = perchMoving;
       taskbarSit = false;
     } else if (edge.startsWith('preview:')) {
@@ -2567,6 +2609,9 @@
       }
     } else if (edge.startsWith('ground:')) {
       const [, act, dir] = edge.split(':');
+      // Sitting down or lying down to sleep ends the weather moment;
+      // standing and strolling on the ground may keep it.
+      if (act === 'sit' || act === 'sleep') cancelWeather();
       groundAct = act || 'idle';
       descending = false;
       perchEdge = null;
@@ -2575,6 +2620,13 @@
       if (dir === 'left' || dir === 'right') facing = dir === 'left' ? -1 : 1;
       if (act === 'stretch') playAction('stretch');
     } else {
+      // Arriving on a side/bottom edge (or the taskbar seat) ends any
+      // weather moment at once: draped there, the outfit pose and cloud
+      // do not fit and used to leave her stuck standing in the frame.
+      // A top edge may keep the weather — pose and cloud fit there.
+      if (edge === 'left' || edge === 'right' || edge === 'bottom' || edge === 'taskbar') {
+        cancelWeather();
+      }
       perchMoving = 0;
       descending = false;
       groundAct = null;
