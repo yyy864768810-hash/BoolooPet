@@ -122,7 +122,7 @@ interface PetFileDrop {
 
 /**
  * Outcome of handing dropped files to Karina: Rust copies them into
- * `Desktop/Karina收件箱/` (see src-tauri/src/karina.rs). `skipped` counts the
+ * `Documents/Karina收件箱/` (see src-tauri/src/karina.rs). `skipped` counts the
  * folders, oversized files and unreadable paths that were left behind.
  */
 interface KarinaInboxResult {
@@ -135,7 +135,7 @@ interface KarinaInboxResult {
 }
 
 /**
- * One message Karina left for the pet in `Desktop/Karina收件箱/messages.json`.
+ * One message Karina left for the pet in `Documents/Karina收件箱/messages.json`.
  * The poll consumes the file, so each message is announced exactly once; `id`
  * lets the renderer drop a duplicate if a poll ever overlaps.
  */
@@ -154,7 +154,7 @@ interface KarinaMessage {
 
 /**
  * Changsha's weather for a weather moment over the pet's head, read by Rust
- * from `Desktop/Karina收件箱/weather.json` (see src-tauri/src/karina.rs).
+ * from `Documents/Karina收件箱/weather.json` (see src-tauri/src/karina.rs).
  * `source: 'season'` is the gentle guess used when no fresh file exists.
  */
 interface KarinaWeather {
@@ -165,7 +165,7 @@ interface KarinaWeather {
 
 /**
  * One contextual line from Karina's batch in
- * `Desktop/Karina收件箱/smart-lines.json`, written a few times a day
+ * `Documents/Karina收件箱/smart-lines.json`, written a few times a day
  * about Yunny's actual day / songs. The pet draws locally: proactively
  * every few minutes, and on pats. `hours` is an optional [start, end)
  * local-hour window.
@@ -750,7 +750,7 @@ interface PetApi {
    */
   openProjectPage(): void;
   /**
-   * Copy files dropped on the pet into `Desktop/Karina收件箱/` so Karina can
+   * Copy files dropped on the pet into `Documents/Karina收件箱/` so Karina can
    * pick them up. Folders and oversized files are skipped, not copied.
    */
   karinaInboxDrop(paths: string[]): Promise<KarinaInboxResult>;

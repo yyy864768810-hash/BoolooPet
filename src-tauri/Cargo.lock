@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "booloo"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",

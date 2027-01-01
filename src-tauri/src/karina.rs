@@ -1,7 +1,7 @@
 // ============================================================================
 // Karina's inbox — the hand-off between the pet and Muse.
 //
-// Dropping a file on the pet copies it into `Desktop/Karina收件箱/`, where
+// Dropping a file on the pet copies it into `Documents/Karina收件箱/`, where
 // Karina picks it up; messages Karina leaves in that folder's `messages.json`
 // (a JSON array of `{ id, text }`) are announced by the pet once and consumed.
 // The folder is the whole protocol: no network, no credentials, and the user
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
-/// The inbox folder on the desktop.
+/// The inbox folder in Documents (kept off the desktop at Yunny's request).
 const INBOX_DIR: &str = "Karina收件箱";
 /// The message file Karina writes into the inbox.
 const MESSAGES_FILE: &str = "messages.json";
@@ -46,12 +46,12 @@ const MAX_MESSAGE_CHARS: usize = 500;
 const INBOX_DONE_EVENT: &str = "karina-inbox-done";
 
 fn inbox_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let desktop = app
+    let documents = app
         .path()
-        .desktop_dir()
-        .or_else(|_| app.path().home_dir().map(|home| home.join("Desktop")))
+        .document_dir()
+        .or_else(|_| app.path().home_dir().map(|home| home.join("Documents")))
         .map_err(|error| error.to_string())?;
-    Ok(desktop.join(INBOX_DIR))
+    Ok(documents.join(INBOX_DIR))
 }
 
 fn stamp() -> u128 {
